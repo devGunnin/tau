@@ -46,7 +46,7 @@ pub struct RunSpec {
     pub model: Option<String>,
     /// Reasoning effort, passed to the CLI as is.
     pub effort: Option<String>,
-    /// Where the agent works. The run is not sandboxed: this is the caller's lever.
+    /// Where the agent works. `start` resolves relative paths before spawning the run.
     pub cwd: Option<PathBuf>,
     /// A `Done::session` to continue. Claude Code finds it only from the same `cwd`.
     pub resume: Option<String>,

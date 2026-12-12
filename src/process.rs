@@ -7,7 +7,7 @@ use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Withheld from the CLIs: each would move a run off the subscription login.
 const NON_SUBSCRIPTION_VARS: [&str; 7] = [
@@ -93,6 +93,7 @@ pub(crate) fn children_are_auto_reaped() -> bool {
 
 /// Waits at most `patience` and says which of the streams have data or have closed.
 /// A stream given as `None` is never ready.
+/// Returns `Interrupted` if the budget ends without a successful poll.
 pub(crate) fn readable_within(
     streams: [Option<RawFd>; 2],
     patience: Duration,
@@ -102,15 +103,27 @@ pub(crate) fn readable_within(
     let watch =
         |fd: Option<RawFd>| libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 };
     let mut fds = streams.map(watch);
-    let millis = libc::c_int::try_from(patience.as_millis()).unwrap_or(libc::c_int::MAX);
-    loop {
+    poll_within(patience, |millis| {
         // SAFETY: `fds` is a live array of exactly the two entries the call is told about.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
-        if rc >= 0 {
-            return Ok(fds.map(|fd| fd.revents != 0));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
+        if rc >= 0 { Ok(fds.map(|fd| fd.revents != 0)) } else { Err(io::Error::last_os_error()) }
+    })
+}
+
+fn poll_within(
+    patience: Duration,
+    mut poll: impl FnMut(libc::c_int) -> io::Result<[bool; 2]>,
+) -> io::Result<[bool; 2]> {
+    let start = Instant::now();
+    let mut remaining = patience;
+    loop {
+        let millis = libc::c_int::try_from(remaining.as_millis()).unwrap_or(libc::c_int::MAX);
+        let err = match poll(millis) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => err,
+            result => return result,
+        };
+        remaining = patience.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return Err(err);
         }
     }
@@ -145,6 +158,25 @@ mod tests {
     #[test]
     fn a_normal_host_reaps_its_own_children() {
         assert!(!children_are_auto_reaped());
+    }
+
+    #[test]
+    fn repeated_interrupts_do_not_restart_the_poll_budget() {
+        let mut calls = 0;
+        let result = poll_within(Duration::from_millis(5), |millis| {
+            assert!((0..=5).contains(&millis));
+            calls += 1;
+            if calls > 1 {
+                assert!(millis < 5, "a retry must use only the remaining budget");
+            }
+            if calls == 4 {
+                return Ok([false; 2]);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert!(calls < 4, "kept polling after spending the budget: {result:?}");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

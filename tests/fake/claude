@@ -3,12 +3,21 @@
 # directory; the first word of the prompt (read from stdin) picks the behaviour.
 # A file named `login` in the working directory changes what `auth status` does: `api`
 # reports an API-key login, `failing` exits 1 after a valid report, `slow` never answers
-# and `helper` leaves a background process holding the output open.
+# `helper` leaves a process holding the output open, and `gated` waits for a file.
 if [ "$1 $2" = "auth status" ]; then
   login=$(cat login 2>/dev/null)
   method=claude.ai
   [ "$login" = api ] && method=api_key
   [ "$login" = slow ] && { echo $$ > status.pid; sleep 20; }
+  if [ "$login" = gated ]; then
+    echo $$ > status.pid
+    attempts=0
+    while [ ! -f continue-login ]; do
+      [ "$attempts" -lt 300 ] || exit 1
+      attempts=$((attempts + 1))
+      sleep 0.01
+    done
+  fi
   [ "$login" = helper ] && { sleep 20 & echo $! > helper.pid; }
   echo "warning: diagnostics that are not part of the report" >&2
   printf '{"loggedIn":true,"authMethod":"%s","apiProvider":"firstParty","email":"someone@example.com"}\n' "$method"

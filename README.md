@@ -96,7 +96,8 @@ A bad command line exits 2 with a message on stderr and prints no JSON.
 ### Stopping
 
 SIGINT, SIGTERM or SIGHUP to `pneuma`, or the time limit, stops the whole process tree: the
-CLI runs in its own process group, which gets SIGTERM, then SIGKILL after 3 seconds.
+agent CLI runs in its own process group, which gets SIGTERM, then SIGKILL after 3 seconds.
+During the login check, the status command's process group gets SIGKILL immediately.
 `done` is still printed, also when the signal comes before the CLI was started: while the
 prompt is read or the login is checked. A process that moved itself to another group or
 session escapes.

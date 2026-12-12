@@ -1,5 +1,6 @@
 //! One run: the CLI process, the threads that watch it, and the event stream.
 
+use std::env;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::panic;
@@ -105,8 +106,15 @@ impl Iterator for Run {
 
 /// Returns at once; the run checks the CLI's login, then starts it. A CLI that is refused
 /// or cannot be started ends the run `failed`. Dropping the `Run` does not stop the CLI.
-pub fn start(spec: RunSpec) -> Result<Run, Error> {
+pub fn start(mut spec: RunSpec) -> Result<Run, Error> {
     spec.validate()?;
+    if let Some(cwd) = spec.cwd.as_mut().filter(|cwd| cwd.is_relative()) {
+        let base = env::current_dir().map_err(|err| {
+            Error::Invalid(format!("could not resolve cwd {}: {err}", cwd.display()))
+        })?;
+        *cwd = base.join(cwd.as_path());
+        assert!(cwd.is_absolute(), "resolved working directory must be absolute");
+    }
     if process::children_are_auto_reaped() {
         let reason = "this process ignores SIGCHLD, so a CLI's process group could not be held";
         return Err(Error::Refused(reason.into()));

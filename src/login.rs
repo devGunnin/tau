@@ -139,11 +139,21 @@ fn follow(child: &mut Child, stopped: &dyn Fn() -> Option<Status>) -> Result<Rep
     let mut texts = [Vec::new(), Vec::new()];
     let deadline = Instant::now() + CHECK_LIMIT;
     let exit = loop {
+        if let Some(status) = stopped() {
+            return Err(Halt::Stopped(status));
+        }
+        if Instant::now() >= deadline {
+            return Err(Halt::TimedOut);
+        }
         // The exit is looked at before the pipes, so all that was written before it is read.
         let exited = child.try_wait()?;
         let patience = if exited.is_some() { Duration::ZERO } else { TICK };
         let descriptors = [0, 1].map(|index| streams[index].as_ref().map(AsRawFd::as_raw_fd));
-        let ready = process::readable_within(descriptors, patience)?;
+        let ready = match process::readable_within(descriptors, patience) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         for index in 0..2 {
             if ready[index] {
                 read_some(&mut streams[index], &mut texts[index])?;
@@ -151,12 +161,6 @@ fn follow(child: &mut Child, stopped: &dyn Fn() -> Option<Status>) -> Result<Rep
         }
         if let (Some(exit), [false, false]) = (exited, ready) {
             break exit;
-        }
-        if let Some(status) = stopped() {
-            return Err(Halt::Stopped(status));
-        }
-        if Instant::now() >= deadline {
-            return Err(Halt::TimedOut);
         }
     };
     let [stdout, stderr] = texts.map(|text| String::from_utf8_lossy(&text).into_owned());
