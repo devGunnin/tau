@@ -17,6 +17,7 @@
 mod claude;
 mod codex;
 mod event;
+mod login;
 mod process;
 mod run;
 mod spec;

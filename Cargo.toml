@@ -2,7 +2,7 @@
 name = "pneuma"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 description = "Thin runner for the Claude Code and Codex CLIs: run, stream, resume, cancel."
 publish = false
 

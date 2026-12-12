@@ -1,31 +1,45 @@
-//! The few process calls std lacks: signalling a whole group, waiting without reaping.
+//! The few process calls std lacks: signalling a whole group, waiting without reaping,
+//! and waiting for a pipe without committing to a blocking read.
 
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-/// API-key variables are withheld so the CLIs use their own subscription login.
-const API_KEY_VARS: [&str; 4] =
-    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"];
+/// Withheld from the CLIs: each would move a run off the subscription login.
+const NON_SUBSCRIPTION_VARS: [&str; 7] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+];
 
-/// Starts the CLI as the leader of a new process group, with all three streams piped.
-pub(crate) fn spawn(program: &OsStr, args: &[String], cwd: Option<&Path>) -> io::Result<Child> {
+/// The CLI with the environment every Pneuma invocation of it gets.
+pub(crate) fn command(program: &OsStr, cwd: Option<&Path>) -> Command {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for var in API_KEY_VARS {
+    for var in NON_SUBSCRIPTION_VARS {
         command.env_remove(var);
     }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    command.spawn()
+    command
+}
+
+/// Starts the CLI as the leader of a new process group, with all three streams piped.
+pub(crate) fn spawn(program: &OsStr, args: &[String], cwd: Option<&Path>) -> io::Result<Child> {
+    command(program, cwd)
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 /// Sends `signal` to every process in the group; a group that is already gone is fine.
@@ -62,5 +76,63 @@ pub(crate) fn wait_for_exit(pid: u32) -> io::Result<()> {
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }
+    }
+}
+
+/// Whether the kernel reaps this process's children by itself (SIGCHLD ignored). An exited
+/// child then pins neither its pid nor its group id, so signalling the group is unsafe.
+pub(crate) fn children_are_auto_reaped() -> bool {
+    // SAFETY: sigaction is plain data; with a null new action the call only reads into it.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: `action` is a live, writable sigaction for the whole call.
+    let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) };
+    assert_eq!(rc, 0, "reading the SIGCHLD disposition cannot fail");
+    action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0
+}
+
+/// Blocks until `stream` has data or has closed (`true`), or `run_over` has hung up
+/// because the run ended (`false`); the end of the run wins when both hold.
+pub(crate) fn wait_readable(stream: RawFd, run_over: RawFd) -> io::Result<bool> {
+    assert!(stream >= 0 && run_over >= 0 && stream != run_over, "two distinct open descriptors");
+    let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut fds = [watch(stream), watch(run_over)];
+    loop {
+        // SAFETY: `fds` is a live array of exactly the two entries the call is told about.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc > 0 {
+            return Ok(fds[1].revents == 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    #[test]
+    fn a_normal_host_reaps_its_own_children() {
+        assert!(!children_are_auto_reaped());
+    }
+
+    #[test]
+    fn waiting_for_a_stream_ends_on_data_on_close_and_when_the_run_is_over() {
+        let (stream, mut feed) = io::pipe().unwrap();
+        let (run_over, run) = io::pipe().unwrap();
+        feed.write_all(b"x").unwrap();
+        assert!(wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()).unwrap());
+        drop(run);
+        assert!(!wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()).unwrap());
+
+        let (closed, feed) = io::pipe().unwrap();
+        let (run_over, _run) = io::pipe().unwrap();
+        drop(feed);
+        assert!(wait_readable(closed.as_raw_fd(), run_over.as_raw_fd()).unwrap());
     }
 }

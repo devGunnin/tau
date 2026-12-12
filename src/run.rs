@@ -1,6 +1,7 @@
 //! One run: the CLI process, the threads that watch it, and the event stream.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::panic;
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use crate::claude::{self, Claude};
 use crate::codex;
 use crate::event::{Done, Event, Status, Tokens};
+use crate::login;
 use crate::process;
 use crate::spec::{Engine, Error, RunSpec};
 
@@ -40,6 +42,8 @@ enum Msg {
     Diagnostic(String),
     StreamClosed,
     Exited,
+    /// The exit could not be watched, so the process group may no longer be ours.
+    WatchFailed(String),
     Cancel,
 }
 
@@ -48,6 +52,7 @@ pub struct Run {
     events: Receiver<Event>,
     control: Sender<Msg>,
     driver: JoinHandle<()>,
+    done: Option<Done>,
 }
 
 /// Stops a run from any thread.
@@ -71,13 +76,10 @@ impl Run {
         self.canceller().cancel();
     }
 
-    /// Blocks until the run ends, discarding the events before `Done`.
+    /// Blocks until the run ends and returns its result, also after the events were read.
     pub fn wait(mut self) -> Done {
-        let done = self.by_ref().find_map(|event| match event {
-            Event::Done(done) => Some(done),
-            _ => None,
-        });
-        if let Some(done) = done {
+        while self.next().is_some() {}
+        if let Some(done) = self.done.take() {
             return done;
         }
         // Every run ends with Done unless its driver thread panicked: surface that panic.
@@ -92,13 +94,23 @@ impl Iterator for Run {
     type Item = Event;
 
     fn next(&mut self) -> Option<Event> {
-        self.events.recv().ok()
+        let event = self.events.recv().ok()?;
+        if let Event::Done(done) = &event {
+            self.done = Some(done.clone());
+        }
+        Some(event)
     }
 }
 
-/// Starts the CLI and returns at once. Dropping the `Run` does not stop the CLI.
+/// Checks the CLI's login, starts it and returns. Dropping the `Run` does not stop the CLI.
 pub fn start(spec: RunSpec) -> Result<Run, Error> {
     spec.validate()?;
+    if process::children_are_auto_reaped() {
+        let reason = "this process ignores SIGCHLD, so a CLI's process group could not be held";
+        return Err(Error::Refused(reason.into()));
+    }
+    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
+    login::require_subscription(spec.engine, &program, spec.cwd.as_deref())?;
     let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
         Engine::ClaudeCode => {
             (claude::args(&spec), spec.prompt.clone(), Box::new(Claude::default()), None)
@@ -108,15 +120,23 @@ pub fn start(spec: RunSpec) -> Result<Run, Error> {
             (codex::args(&spec), codex::stdin_text(&spec), Box::new(parser), warning)
         }
     };
-    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
-    let mut child = process::spawn(program.as_os_str(), &args, spec.cwd.as_deref())
-        .map_err(|source| Error::Spawn { program, source })?;
+    let spawn_error = |source| Error::Spawn { program: program.clone(), source };
+    let mut child =
+        process::spawn(program.as_os_str(), &args, spec.cwd.as_deref()).map_err(spawn_error)?;
 
     let (control, inbox) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
-    watch(&mut child, stdin_text, &control);
+    let run_over = match watch(&mut child, stdin_text, &control) {
+        Ok(run_over) => run_over,
+        Err(source) => {
+            // Nothing watches this CLI yet: stop it rather than leave it running unseen.
+            child.kill().and_then(|()| child.wait()).map_err(spawn_error)?;
+            return Err(spawn_error(source));
+        }
+    };
     let driver = Driver {
         pgid: child.id(),
+        group_lost: false,
         child,
         parser,
         inbox,
@@ -131,9 +151,10 @@ pub fn start(spec: RunSpec) -> Result<Run, Error> {
         cost_usd: None,
         diagnostics: String::new(),
         warning,
+        _run_over: run_over,
     };
     let driver = thread::spawn(move || driver.run());
-    Ok(Run { events, control, driver })
+    Ok(Run { events, control, driver, done: None })
 }
 
 /// Runs to the end and returns the result, for callers that need no live events.
@@ -142,7 +163,10 @@ pub fn run(spec: RunSpec) -> Result<Done, Error> {
 }
 
 /// Spawns the threads that feed the prompt in and report output and exit to the driver.
-fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) {
+/// Returns the pipe whose closing tells the output readers that the run is over.
+fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) -> io::Result<PipeWriter> {
+    let (run_over, hold) = io::pipe()?;
+    let stderr_run_over = run_over.try_clone()?;
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
@@ -155,16 +179,15 @@ fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) {
         }
     });
     let tx = control.clone();
-    thread::spawn(move || pump(stdout, &tx, Msg::Stdout));
+    thread::spawn(move || pump(stdout, &run_over, &tx, Msg::Stdout));
     let tx = control.clone();
-    thread::spawn(move || pump(stderr, &tx, Msg::Diagnostic));
+    thread::spawn(move || pump(stderr, &stderr_run_over, &tx, Msg::Diagnostic));
     let tx = control.clone();
-    thread::spawn(move || {
-        if let Err(err) = process::wait_for_exit(pid) {
-            report(&tx, Msg::Diagnostic(format!("pneuma: could not watch the process: {err}")));
-        }
-        report(&tx, Msg::Exited);
+    thread::spawn(move || match process::wait_for_exit(pid) {
+        Ok(()) => report(&tx, Msg::Exited),
+        Err(err) => report(&tx, Msg::WatchFailed(format!("pneuma: lost the process: {err}"))),
     });
+    Ok(hold)
 }
 
 fn report(tx: &Sender<Msg>, msg: Msg) {
@@ -172,20 +195,40 @@ fn report(tx: &Sender<Msg>, msg: Msg) {
     let _ = tx.send(msg);
 }
 
-/// Forwards a stream line by line until it closes; invalid UTF-8 is replaced, not fatal.
-fn pump(stream: impl Read, tx: &Sender<Msg>, wrap: fn(String) -> Msg) {
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
+/// Forwards a stream line by line until it closes or the run is over, whichever is first:
+/// a process the agent left running may keep the stream open long after the run.
+fn pump(
+    mut stream: impl Read + AsRawFd,
+    run_over: &PipeReader,
+    tx: &Sender<Msg>,
+    wrap: fn(String) -> Msg,
+) {
+    let line_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_string();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => report(tx, wrap(String::from_utf8_lossy(&line).trim_end().to_string())),
-            Err(err) => {
-                report(tx, Msg::Diagnostic(format!("pneuma: could not read output: {err}")));
-                break;
-            }
+        match process::wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: poll failed: {err}"))),
         }
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: read failed: {err}"))),
+        };
+        // Only the new bytes can hold a line end: what was pending had none.
+        let mut searched = pending.len();
+        pending.extend_from_slice(&chunk[..read]);
+        while let Some(offset) = pending[searched..].iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=searched + offset).collect();
+            report(tx, wrap(line_of(&line)));
+            searched = 0;
+        }
+    }
+    if !pending.is_empty() {
+        report(tx, wrap(line_of(&pending)));
     }
     report(tx, Msg::StreamClosed);
 }
@@ -194,6 +237,8 @@ struct Driver {
     child: Child,
     /// The CLI leads its own process group, so its pid is the group id.
     pgid: u32,
+    /// Set when the group id can no longer be trusted to be the CLI's: never signal then.
+    group_lost: bool,
     parser: Box<dyn Parser>,
     inbox: Receiver<Msg>,
     events: Sender<Event>,
@@ -207,6 +252,8 @@ struct Driver {
     cost_usd: Option<f64>,
     diagnostics: String,
     warning: Option<String>,
+    /// Closes when the driver ends, which releases the output readers.
+    _run_over: PipeWriter,
 }
 
 impl Driver {
@@ -235,12 +282,19 @@ impl Driver {
         // A limit too far off to represent is no limit at all.
         let mut wake = self.time_limit.and_then(|limit| self.started.checked_add(limit));
         loop {
+            // The clock is checked before the queue: steady output must not put off a limit.
             let msg = match wake {
+                Some(at) if Instant::now() >= at => Err(RecvTimeoutError::Timeout),
                 Some(at) => self.inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match msg {
                 Ok(Msg::Exited) => return stopped,
+                Ok(Msg::WatchFailed(problem)) => {
+                    self.group_lost = true;
+                    self.note(&problem);
+                    return stopped;
+                }
                 Ok(Msg::Cancel) if stopped.is_none() => {
                     stopped = Some(Status::Cancelled);
                     wake = Some(self.terminate());
@@ -268,6 +322,9 @@ impl Driver {
     }
 
     fn signal(&mut self, signal: libc::c_int) {
+        if self.group_lost {
+            return self.note("pneuma: the process group was not signalled: it may not be ours");
+        }
         if let Err(err) = process::signal_group(self.pgid, signal) {
             self.note(&format!("pneuma: could not signal the process group: {err}"));
         }
@@ -294,7 +351,7 @@ impl Driver {
                 self.open_streams -= 1;
             }
             // A repeated cancel, or one that lost the race with the exit: nothing to do.
-            Msg::Cancel | Msg::Exited => {}
+            Msg::Cancel | Msg::Exited | Msg::WatchFailed(_) => {}
         }
     }
 

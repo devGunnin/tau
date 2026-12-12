@@ -1,6 +1,15 @@
 #!/bin/sh
 # Fake Codex CLI for tests. It records its arguments and stdin in the working directory;
 # the first word of the last stdin line (the prompt) picks the behaviour.
+# A file named `api-login` in the working directory makes it report an API-key login.
+if [ "$1 $2" = "login status" ]; then
+  if [ -e api-login ]; then
+    echo "Logged in using an API key - sk-fake***" >&2
+  else
+    echo "Logged in using ChatGPT" >&2
+  fi
+  exit 0
+fi
 printf '%s\n' "$@" > args.txt
 thread=22222222-2222-4222-8222-222222222222
 before_last=

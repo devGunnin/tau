@@ -16,6 +16,15 @@ impl Tokens {
         self.input + self.output + self.cache_read + self.cache_write
     }
 
+    pub(crate) fn plus(&self, more: &Tokens) -> Tokens {
+        Tokens {
+            input: self.input + more.input,
+            output: self.output + more.output,
+            cache_read: self.cache_read + more.cache_read,
+            cache_write: self.cache_write + more.cache_write,
+        }
+    }
+
     pub(crate) fn saturating_sub(&self, earlier: &Tokens) -> Tokens {
         Tokens {
             input: self.input.saturating_sub(earlier.input),

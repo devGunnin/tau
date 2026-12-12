@@ -4,16 +4,20 @@ A thin runner for the Claude Code and Codex CLIs. It starts the CLI headless, st
 the agent does as JSON lines, and reports tokens, cost and the session to resume. It stays
 out of the agent's way: no rules, no reminders, no extra tools, no permission prompts.
 
-Models are used only through the CLIs' own subscription login. Pneuma never reads or writes
-credentials, and it withholds `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`
-and `CODEX_API_KEY` from the CLI so a stray key cannot switch a run to API billing.
+Models are used only through the CLIs' own subscription login, and Pneuma never reads or
+writes credentials. Before each run it asks the CLI how it is logged in (`claude auth
+status`, `codex login status`) and refuses to run unless that is the subscription login. It
+also withholds the variables that would switch a CLI to an API key or a cloud provider
+(`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
+`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `OPENAI_API_KEY`, `CODEX_API_KEY`) and
+pins Codex to its built-in OpenAI provider.
 
 This command line and its output are what other tools build on (Agora among them): a
 breaking change to either needs their agreement first.
 
 ## Install
 
-Needs a Unix system, Rust 1.85 or newer, and `claude` and/or `codex` on `PATH`, logged in.
+Needs a Unix system, Rust 1.87 or newer, and `claude` and/or `codex` on `PATH`, logged in.
 
 ```sh
 cargo install --path .
@@ -22,14 +26,15 @@ cargo install --path .
 ## CLI
 
 ```
-pneuma run --engine claude-code|codex [--model M] [--effort X] [--cwd D]
+pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
            [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `--engine` | `claude-code` or `codex`. Required. |
-| `--model`, `--effort` | Passed to the CLI as given. Left out, the CLI's own default applies. |
+| `--model` | Passed to the CLI as given. Required. |
+| `--effort` | Passed to the CLI as given. Left out, the CLI's own default applies. |
 | `--cwd` | Where the agent works. Default: the current directory. |
 | `--resume` | The `session` of an earlier `done` line, to continue that conversation. |
 | `--time-limit` | Seconds (decimals allowed) after which the run is stopped. Default: none. |
@@ -63,7 +68,7 @@ One JSON object per line on stdout. The last line is always `done`.
 | `status` | Exit code | Meaning |
 | --- | --- | --- |
 | `ok` | 0 | The CLI finished its turn and exited cleanly. |
-| `failed` | 1 | The CLI reported an error, crashed, or could not be started. `error` says why. |
+| `failed` | 1 | The CLI reported an error, crashed, could not be started, or is not on its subscription login. `error` says why. |
 | `timed_out` | 124 | `--time-limit` passed and Pneuma stopped the run. |
 | `cancelled` | 130 | Pneuma received SIGINT, SIGTERM or SIGHUP and stopped the run. |
 
@@ -91,7 +96,8 @@ A bad command line exits 2 with a message on stderr and prints no JSON.
 
 SIGINT, SIGTERM or SIGHUP to `pneuma`, or the time limit, stops the whole process tree: the
 CLI runs in its own process group, which gets SIGTERM, then SIGKILL after 3 seconds.
-`done` is still printed. A process that moved itself to another group or session escapes.
+`done` is still printed, also when the signal comes before the CLI was started. A process
+that moved itself to another group or session escapes.
 
 When the CLI exits by itself, Pneuma signals nothing: what the agent left running in the
 background keeps running. If stdout is closed while a run is going, the run is cancelled.
@@ -104,7 +110,7 @@ The CLIs are started like this, with the prompt on stdin:
 claude -p --output-format stream-json --verbose --dangerously-skip-permissions
        [--model=M] [--effort=X] [--resume=S] [--append-system-prompt=TEXT]
 codex exec [resume] --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
-       [-m M] [-c model_reasoning_effort="X"] [SESSION] -
+       -c model_provider="openai" [-m M] [-c model_reasoning_effort="X"] [SESSION] -
 ```
 
 Permissions and the sandbox are bypassed. Pneuma does not sandbox: choose `--cwd`, the
@@ -150,17 +156,21 @@ for event in run {
 | Item | What it is |
 | --- | --- |
 | `RunSpec` | `engine`, `prompt`, and optional `model`, `effort`, `cwd`, `resume`, `time_limit`, `extra_system`, `program` (a CLI binary other than the one on `PATH`). |
-| `start(spec) -> Result<Run, Error>` | Starts the CLI and returns at once. |
+| `start(spec) -> Result<Run, Error>` | Checks the CLI's login, starts it and returns. |
 | `run(spec) -> Result<Done, Error>` | Starts it and waits for the result. |
-| `Run` | An iterator of `Event`, ending with `Event::Done`. `canceller()`, `cancel()`, `wait() -> Done`. Dropping it does not stop the CLI. |
+| `Run` | An iterator of `Event`, ending with `Event::Done`. `canceller()`, `cancel()`, `wait() -> Done` (also after the events were read). Dropping it does not stop the CLI. |
 | `Event` | `Session`, `Text`, `Tool`, `Usage`, `Done`: the JSON lines above, via serde. |
 | `Done` | `status`, `final_text`, `tokens`, `cost_usd`, `seconds`, `session`, `error`, `warning`. |
-| `Error` | `Invalid` (the spec cannot be run) or `Spawn` (the CLI could not be started). |
+| `Error` | `Invalid` (the spec cannot be run), `Refused` (the CLI is not on its subscription login, or the host process ignores SIGCHLD) or `Spawn` (the CLI could not be started). |
 | `PREAMBLE` | The text quoted above. |
 
 ## Limits
 
 - Unix only.
+- A Claude Code login by long-lived token (`claude setup-token`) is refused: only the
+  `claude.ai` login counts as the subscription.
+- A program using the library must not ignore SIGCHLD: Pneuma has to wait for the CLI to
+  keep hold of its process group. The `pneuma` binary resets it for itself.
 - Claude Code finds a session to resume only from the directory it was started in.
 - If `pneuma` itself is killed with SIGKILL, the CLI it started keeps running.
 - A background process the agent leaves holding the CLI's output open delays `done` by up

@@ -128,12 +128,16 @@ pub enum Error {
     Invalid(String),
     /// The CLI could not be started, most often because it is not installed.
     Spawn { program: PathBuf, source: io::Error },
+    /// Pneuma will not run here: the CLI is not on its subscription login, or this process
+    /// ignores SIGCHLD and so could not keep hold of the CLI's process group.
+    Refused(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Invalid(message) => write!(f, "invalid run: {message}"),
+            Error::Refused(reason) => write!(f, "refused to run: {reason}"),
             Error::Spawn { program, source } => {
                 write!(f, "could not start {}: {source}", program.display())
             }
@@ -144,7 +148,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Invalid(_) => None,
+            Error::Invalid(_) | Error::Refused(_) => None,
             Error::Spawn { source, .. } => Some(source),
         }
     }

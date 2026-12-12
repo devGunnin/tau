@@ -19,7 +19,14 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
     if spec.resume.is_some() {
         args.push("resume".into());
     }
-    let fixed = ["--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"];
+    // The built-in provider is named so that a configured one cannot bill the run elsewhere.
+    let fixed = [
+        "--json",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--skip-git-repo-check",
+        "-c",
+        "model_provider=\"openai\"",
+    ];
     args.extend(fixed.map(String::from));
     if let Some(model) = &spec.model {
         args.extend(["-m".into(), model.clone()]);
@@ -96,14 +103,16 @@ fn find_rollout(dir: &Path, suffix: &str, depth: u8) -> io::Result<Option<PathBu
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             if depth == 0 {
                 continue;
             }
             if let Some(found) = find_rollout(&entry.path(), suffix, depth - 1)? {
                 return Ok(Some(found));
             }
-        } else if entry.file_name().to_string_lossy().ends_with(suffix) {
+        } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(suffix) {
+            // Regular files only: opening a pipe or a link by that name could block or stray.
             return Ok(Some(entry.path()));
         }
     }
@@ -224,7 +233,9 @@ mod tests {
     fn builds_bypass_args_for_new_and_resumed_sessions() {
         let mut spec = RunSpec::new(Engine::Codex, "do it");
         let bypass = "--dangerously-bypass-approvals-and-sandbox";
-        assert_eq!(args(&spec), ["exec", "--json", bypass, "--skip-git-repo-check", "-"]);
+        let provider = "model_provider=\"openai\"";
+        let fresh = ["exec", "--json", bypass, "--skip-git-repo-check", "-c", provider, "-"];
+        assert_eq!(args(&spec), fresh);
         assert_eq!(stdin_text(&spec), format!("{PREAMBLE}\n\ndo it"));
 
         spec.model = Some("gpt-x".into());
@@ -233,7 +244,7 @@ mod tests {
         let resumed = args(&spec);
         assert_eq!(resumed[..2], ["exec", "resume"]);
         assert_eq!(
-            resumed[5..],
+            resumed[7..],
             ["-m", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "thread-9", "-"]
         );
         assert_eq!(stdin_text(&spec), "do it");

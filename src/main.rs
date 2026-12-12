@@ -3,16 +3,17 @@
 use std::env;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pneuma::{Done, Engine, Error, Event, RunSpec, Status, Tokens};
+use pneuma::{Canceller, Done, Engine, Error, Event, RunSpec, Status, Tokens};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 const USAGE: &str = "\
-usage: pneuma run --engine claude-code|codex [--model M] [--effort X] [--cwd D]
+usage: pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
                   [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
 
 Runs the Claude Code or Codex CLI headless and prints JSON lines: session, text,
@@ -21,6 +22,14 @@ SIGINT or SIGTERM stops the whole process tree and still prints done (cancelled)
 Exit code: 0 ok, 1 failed, 2 usage error, 124 timed out, 130 cancelled.";
 
 const EXIT_USAGE: u8 = 2;
+const EXIT_CANCELLED: u8 = 130;
+
+/// What a stop signal has to do depends on how far the command got.
+enum Stage {
+    Preparing,
+    Running(Canceller),
+    Over,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -40,9 +49,40 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match parse_run(&args[1..]) {
-        Ok(spec) => execute(spec),
+    run_command(&args[1..])
+}
+
+fn run_command(args: &[String]) -> ExitCode {
+    let started = Instant::now();
+    // A parent that ignores SIGCHLD passes that on, and then no CLI could be waited for.
+    let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    assert_ne!(previous, libc::SIG_ERR, "SIGCHLD can always be reset");
+    // Registered before the prompt is read so no stop signal can slip past unhandled.
+    let signals = match Signals::new([SIGINT, SIGTERM, SIGHUP]) {
+        Ok(signals) => signals,
+        Err(err) => return usage_error(&format!("could not install signal handlers: {err}")),
+    };
+    let stage = Arc::new(Mutex::new(Stage::Preparing));
+    let watched = Arc::clone(&stage);
+    thread::spawn(move || stop_on_signal(signals, &watched, started));
+    match parse_run(args) {
+        Ok(spec) => execute(spec, &stage, started),
         Err(message) => usage_error(&message),
+    }
+}
+
+fn stop_on_signal(mut signals: Signals, stage: &Mutex<Stage>, started: Instant) {
+    for _ in signals.forever() {
+        let stage = stage.lock().expect("no thread panics while holding the stage");
+        match &*stage {
+            Stage::Running(canceller) => canceller.cancel(),
+            Stage::Over => {}
+            Stage::Preparing => {
+                // No CLI was started, so there is no tree to stop: report and leave.
+                finish(&unstarted(Status::Cancelled, None, started));
+                process::exit(i32::from(EXIT_CANCELLED));
+            }
+        }
     }
 }
 
@@ -90,6 +130,9 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
         }
     }
     spec.engine = engine.ok_or("--engine is required")?;
+    if spec.model.is_none() {
+        return Err("--model is required".into());
+    }
     spec.prompt = match prompt.ok_or("PROMPT is required")? {
         dash if dash == "-" => read_stdin()?,
         text => text,
@@ -112,21 +155,23 @@ fn read_stdin() -> Result<String, String> {
 }
 
 /// Runs the spec, printing each event as a JSON line; the last line is always `done`.
-fn execute(spec: RunSpec) -> ExitCode {
-    let started = Instant::now();
-    // Registered before the CLI starts so no stop signal can slip past unhandled.
-    let mut signals = match Signals::new([SIGINT, SIGTERM, SIGHUP]) {
-        Ok(signals) => signals,
-        Err(err) => return usage_error(&format!("could not install signal handlers: {err}")),
-    };
+fn execute(spec: RunSpec, stage: &Mutex<Stage>, started: Instant) -> ExitCode {
+    // Held across the start: a stop signal either finds the run or comes before it exists.
+    let mut current = stage.lock().expect("no thread panics while holding the stage");
     let run = match pneuma::start(spec) {
         Ok(run) => run,
-        Err(Error::Invalid(message)) => return usage_error(&message),
-        Err(err) => return finish(&failed(err.to_string(), started)),
+        Err(err) => {
+            *current = Stage::Over;
+            drop(current);
+            return match err {
+                Error::Invalid(message) => usage_error(&message),
+                err => finish(&unstarted(Status::Failed, Some(err.to_string()), started)),
+            };
+        }
     };
     let canceller = run.canceller();
-    let on_signal = canceller.clone();
-    thread::spawn(move || signals.forever().for_each(|_| on_signal.cancel()));
+    *current = Stage::Running(canceller.clone());
+    drop(current);
 
     let mut stdout = io::stdout().lock();
     let mut reader_gone = false;
@@ -146,19 +191,24 @@ fn execute(spec: RunSpec) -> ExitCode {
     match status {
         Some(_) if reader_gone => ExitCode::FAILURE,
         Some(status) => exit_code(status),
-        None => finish(&failed("pneuma: the run ended without a result".into(), started)),
+        None => {
+            let error = Some("pneuma: the run ended without a result".to_string());
+            finish(&unstarted(Status::Failed, error, started))
+        }
     }
 }
 
-fn failed(error: String, started: Instant) -> Done {
+/// The result of a command that ended without a CLI run of its own to report.
+fn unstarted(status: Status, error: Option<String>, started: Instant) -> Done {
+    assert_ne!(status, Status::Ok, "a run that never started cannot have succeeded");
     Done {
-        status: Status::Failed,
+        status,
         final_text: String::new(),
         tokens: Tokens::default(),
         cost_usd: None,
         seconds: started.elapsed().as_secs_f64(),
         session: None,
-        error: Some(error),
+        error,
         warning: None,
     }
 }
@@ -176,7 +226,7 @@ fn exit_code(status: Status) -> ExitCode {
         Status::Ok => 0,
         Status::Failed => 1,
         Status::TimedOut => 124,
-        Status::Cancelled => 130,
+        Status::Cancelled => EXIT_CANCELLED,
     })
 }
 
@@ -218,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_prompt_after_two_dashes_may_look_like_a_flag() {
-        let spec = parse(&["--engine", "claude-code", "--", "--not-a-flag"]).unwrap();
+        let spec = parse(&["--engine", "claude-code", "--model=m", "--", "--not-a-flag"]).unwrap();
         assert_eq!(spec.engine, Engine::ClaudeCode);
         assert_eq!(spec.prompt, "--not-a-flag");
     }
@@ -226,7 +276,8 @@ mod tests {
     #[test]
     fn rejects_bad_command_lines_with_a_reason() {
         assert_eq!(parse(&["hi"]).unwrap_err(), "--engine is required");
-        assert_eq!(parse(&["--engine", "codex"]).unwrap_err(), "PROMPT is required");
+        assert_eq!(parse(&["--engine", "codex", "hi"]).unwrap_err(), "--model is required");
+        assert_eq!(parse(&["--engine", "codex", "--model=m"]).unwrap_err(), "PROMPT is required");
         assert_eq!(parse(&["--engine", "codex", "--model"]).unwrap_err(), "--model needs a value");
         assert_eq!(
             parse(&["--engine", "codex", "--nope", "x"]).unwrap_err(),

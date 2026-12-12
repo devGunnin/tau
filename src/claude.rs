@@ -34,6 +34,7 @@ pub(crate) struct Claude {
     session_seen: bool,
     /// Usage per assistant message id: the fallback total until the `result` line arrives.
     by_message: HashMap<String, Tokens>,
+    running: Tokens,
     reported: Tokens,
     verdict: Option<Verdict>,
 }
@@ -75,13 +76,11 @@ impl Claude {
         let Some(id) = message["id"].as_str() else {
             return;
         };
-        self.by_message.insert(id.into(), tokens_of(&message["usage"]));
-        let total = self.by_message.values().fold(Tokens::default(), |sum, t| Tokens {
-            input: sum.input + t.input,
-            output: sum.output + t.output,
-            cache_read: sum.cache_read + t.cache_read,
-            cache_write: sum.cache_write + t.cache_write,
-        });
+        // A message repeats its usage with every block: swap its old share for the new one.
+        let usage = tokens_of(&message["usage"]);
+        let previous = self.by_message.insert(id.into(), usage).unwrap_or_default();
+        self.running = self.running.saturating_sub(&previous).plus(&usage);
+        let total = self.running;
         if total != self.reported {
             self.reported = total;
             events.push(Event::Usage { tokens: total, cost_usd: None });

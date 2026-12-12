@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,10 +75,9 @@ fn codex_run_streams_events_and_captures_tokens() {
 
     assert_eq!(recorded(&spec, "prompt.txt"), format!("{PREAMBLE}\n\nBe terse.\n\nok beta"));
     let args = recorded(&spec, "args.txt");
-    assert!(
-        args.starts_with("exec\n--json\n--dangerously-bypass-approvals-and-sandbox\n"),
-        "{args}"
-    );
+    let fixed = "exec\n--json\n--dangerously-bypass-approvals-and-sandbox\n\
+                 --skip-git-repo-check\n-c\nmodel_provider=\"openai\"\n-\n";
+    assert_eq!(args, fixed);
 }
 
 #[test]
@@ -134,6 +134,40 @@ fn the_time_limit_stops_the_run() {
         assert_eq!(done.final_text, "working on it");
         assert!(done.session.is_some());
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn steady_output_does_not_put_off_the_time_limit() {
+    let mut spec = fake_spec(Engine::ClaudeCode, "claude-flood", "flood");
+    spec.time_limit = Some(Duration::from_millis(20));
+    let done = pneuma::run(spec).unwrap();
+    assert_eq!(done.status, Status::TimedOut);
+    assert_ne!(done.final_text, "flooded");
+    assert!(done.seconds < 3.0, "{}", done.seconds);
+}
+
+#[test]
+fn wait_returns_the_result_after_the_events_were_read() {
+    let mut run = pneuma::start(fake_spec(Engine::ClaudeCode, "claude-wait", "ok eta")).unwrap();
+    let events: Vec<Event> = run.by_ref().collect();
+    let Some(Event::Done(last)) = events.last() else { panic!("no done event: {events:?}") };
+    let done = run.wait();
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, last.final_text);
+}
+
+#[test]
+fn a_cli_on_an_api_key_login_is_refused_before_it_runs() {
+    for (engine, test) in [(Engine::ClaudeCode, "claude-api"), (Engine::Codex, "codex-api")] {
+        let spec = fake_spec(engine, test, "ok");
+        let dir = spec.cwd.clone().unwrap();
+        fs::write(dir.join("api-login"), "").unwrap();
+        let Err(Error::Refused(reason)) = pneuma::start(spec) else {
+            panic!("{test}: expected the run to be refused")
+        };
+        assert!(reason.ends_with("subscription login only"), "{reason}");
+        assert!(!dir.join("args.txt").exists(), "{test}: the CLI was run");
     }
 }
 
