@@ -1,0 +1,251 @@
+//! The library against fake CLIs: no model is called.
+
+mod common;
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{fake_spec, is_alive, recorded, recorded_pid, send_signal, wait_until};
+use pneuma::{Engine, Error, Event, PREAMBLE, RunSpec, Status, Tokens};
+
+const CLAUDE_SESSION: &str = "11111111-1111-4111-8111-111111111111";
+const CODEX_THREAD: &str = "22222222-2222-4222-8222-222222222222";
+
+#[test]
+fn claude_run_streams_events_and_captures_tokens_and_cost() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-ok", "ok alpha");
+    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+
+    let total = Tokens { input: 4, output: 80, cache_read: 200, cache_write: 20 };
+    assert_eq!(events[0], Event::Session { id: CLAUDE_SESSION.into() });
+    assert_eq!(events[1], Event::Text { text: "Checking.".into() });
+    assert_eq!(events[2], Event::Tool { name: "Bash".into(), summary: "echo hi".into() });
+    assert!(events.contains(&Event::Text { text: "reply: ok alpha".into() }));
+    assert!(events.contains(&Event::Usage { tokens: total, cost_usd: Some(0.0125) }));
+    let Some(Event::Done(done)) = events.last() else { panic!("no done event: {events:?}") };
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, "reply: ok alpha");
+    assert_eq!(done.tokens, total);
+    assert_eq!(done.cost_usd, Some(0.0125));
+    assert_eq!(done.session.as_deref(), Some(CLAUDE_SESSION));
+    assert_eq!((done.error.as_ref(), done.warning.as_ref()), (None, None));
+
+    assert_eq!(recorded(&spec, "prompt.txt"), "ok alpha");
+    let args = recorded(&spec, "args.txt");
+    assert!(args.contains("--dangerously-skip-permissions\n"), "{args}");
+    assert!(args.ends_with(&format!("--append-system-prompt={PREAMBLE}\n")), "{args}");
+}
+
+#[test]
+fn claude_resume_passes_the_session_and_adds_no_text_of_its_own() {
+    let mut spec = fake_spec(Engine::ClaudeCode, "claude-resume", "ok again");
+    spec.resume = Some("0a0a0a0a-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+    spec.model = Some("opus".into());
+    spec.effort = Some("high".into());
+    let done = pneuma::run(spec.clone()).unwrap();
+
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.session, spec.resume);
+    let args = recorded(&spec, "args.txt");
+    let expected = "--model=opus\n--effort=high\n--resume=0a0a0a0a-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n";
+    assert!(args.ends_with(expected), "{args}");
+    assert!(!args.contains("--append-system-prompt"), "{args}");
+}
+
+#[test]
+fn codex_run_streams_events_and_captures_tokens() {
+    let mut spec = fake_spec(Engine::Codex, "codex-ok", "ok beta");
+    spec.extra_system = Some("Be terse.".into());
+    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+
+    let total = Tokens { input: 3657, output: 45, cache_read: 26368, cache_write: 0 };
+    let tool =
+        Event::Tool { name: "command_execution".into(), summary: "/bin/sh -lc 'echo hi'".into() };
+    assert_eq!(events[0], Event::Session { id: CODEX_THREAD.into() });
+    assert_eq!(events[1], Event::Text { text: "Running it.".into() });
+    assert_eq!(events[2], tool);
+    assert_eq!(events[4], Event::Usage { tokens: total, cost_usd: None });
+    let Some(Event::Done(done)) = events.last() else { panic!("no done event: {events:?}") };
+    assert_eq!(events.len(), 6, "{events:?}");
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, "reply: ok beta");
+    assert_eq!((done.tokens, done.cost_usd), (total, None));
+    assert_eq!(done.session.as_deref(), Some(CODEX_THREAD));
+
+    assert_eq!(recorded(&spec, "prompt.txt"), format!("{PREAMBLE}\n\nBe terse.\n\nok beta"));
+    let args = recorded(&spec, "args.txt");
+    assert!(
+        args.starts_with("exec\n--json\n--dangerously-bypass-approvals-and-sandbox\n"),
+        "{args}"
+    );
+}
+
+#[test]
+fn engine_errors_end_the_run_failed_with_the_reason() {
+    let claude = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
+    assert_eq!(claude.status, Status::Failed);
+    assert_eq!(claude.error.as_deref(), Some("Not logged in · Please run /login"));
+    assert_eq!(claude.session.as_deref(), Some(CLAUDE_SESSION));
+
+    let codex = pneuma::run(fake_spec(Engine::Codex, "codex-fail", "fail")).unwrap();
+    assert_eq!(codex.status, Status::Failed);
+    assert_eq!(codex.error.as_deref(), Some("usage limit reached"));
+}
+
+#[test]
+fn a_crash_or_a_silent_exit_is_failed_and_quotes_stderr() {
+    let crash = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-crash", "crash")).unwrap();
+    assert_eq!(crash.status, Status::Failed);
+    let error = crash.error.unwrap();
+    assert_eq!(error, "claude ended without a result (exit status: 3): boom: something broke");
+
+    let silent = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-silent", "silent")).unwrap();
+    assert_eq!(silent.status, Status::Failed);
+    assert_eq!(silent.error.as_deref(), Some("claude ended without a result (exit status: 0)"));
+    assert_eq!(silent.tokens, Tokens::default());
+}
+
+#[test]
+fn unknown_and_non_json_output_is_skipped() {
+    let done = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-noise", "noise x")).unwrap();
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, "reply: noise x");
+    assert_eq!(done.error, None);
+}
+
+#[test]
+fn a_prompt_larger_than_a_pipe_buffer_arrives_whole() {
+    let prompt = format!("count {}", "x".repeat(300_000));
+    let done = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-big", &prompt)).unwrap();
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, prompt.len().to_string());
+}
+
+#[test]
+fn the_time_limit_stops_the_run() {
+    for (engine, test) in [(Engine::ClaudeCode, "claude-limit"), (Engine::Codex, "codex-limit")] {
+        let mut spec = fake_spec(engine, test, "hang");
+        spec.time_limit = Some(Duration::from_millis(300));
+        let started = Instant::now();
+        let done = pneuma::run(spec).unwrap();
+
+        assert_eq!(done.status, Status::TimedOut);
+        assert_eq!(done.error.as_deref(), Some("time limit of 0.3s reached"));
+        assert_eq!(done.final_text, "working on it");
+        assert!(done.session.is_some());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn cancel_stops_the_whole_process_tree() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-tree", "tree");
+    let run = pneuma::start(spec.clone()).unwrap();
+    let cli = recorded_pid(spec.cwd.as_ref().unwrap(), "self.pid");
+    let grandchild = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
+    assert!(is_alive(cli) && is_alive(grandchild));
+
+    let started = Instant::now();
+    run.cancel();
+    let done = run.wait();
+
+    assert_eq!(done.status, Status::Cancelled);
+    assert_eq!(done.error, None);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    wait_until(|| !is_alive(cli) && !is_alive(grandchild));
+}
+
+#[test]
+fn cancel_from_another_thread_kills_a_cli_that_ignores_sigterm() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-stubborn", "stubborn");
+    let mut run = pneuma::start(spec).unwrap();
+    assert!(matches!(run.next(), Some(Event::Session { .. })));
+    let canceller = run.canceller();
+    let started = Instant::now();
+    thread::spawn(move || canceller.cancel());
+    let done = run.wait();
+
+    assert_eq!(done.status, Status::Cancelled);
+    let elapsed = started.elapsed();
+    assert!(elapsed > Duration::from_secs(2) && elapsed < Duration::from_secs(6), "{elapsed:?}");
+}
+
+#[test]
+fn a_clean_exit_leaves_the_agents_background_processes_running() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-linger", "linger");
+    let started = Instant::now();
+    let done = pneuma::run(spec.clone()).unwrap();
+    let grandchild = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
+
+    // The background process holds the output pipes open; the run must not wait for it.
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, "reply: linger");
+    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    assert!(is_alive(grandchild), "a clean exit must not reap the agent's processes");
+    send_signal(grandchild, "-KILL");
+}
+
+#[test]
+fn many_runs_in_parallel_stay_separate() {
+    const RUNS: usize = 48;
+    let started = Instant::now();
+    let runs: Vec<_> = (0..RUNS)
+        .map(|i| {
+            let engine = if i % 2 == 0 { Engine::ClaudeCode } else { Engine::Codex };
+            pneuma::start(fake_spec(engine, &format!("parallel-{i}"), &format!("ok run-{i}")))
+                .unwrap()
+        })
+        .collect();
+    for (i, run) in runs.into_iter().enumerate() {
+        let done = run.wait();
+        assert_eq!(done.status, Status::Ok, "run {i}: {:?}", done.error);
+        assert_eq!(done.final_text, format!("reply: ok run-{i}"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_missing_cli_and_a_bad_spec_are_errors_before_anything_runs() {
+    let mut spec = RunSpec::new(Engine::Codex, "hi");
+    spec.program = Some("/no/such/pneuma-cli".into());
+    let Err(Error::Spawn { program, .. }) = pneuma::start(spec) else {
+        panic!("expected a spawn error")
+    };
+    assert_eq!(program.to_str(), Some("/no/such/pneuma-cli"));
+
+    let Err(err) = pneuma::run(RunSpec::new(Engine::Codex, " ")) else {
+        panic!("expected an error")
+    };
+    assert_eq!(err.to_string(), "invalid run: the prompt is empty");
+}
+
+/// Real model calls: run by hand with `cargo test -- --ignored smoke`.
+fn smoke(engine: Engine) {
+    let mut spec =
+        RunSpec::new(engine, "Run `echo pneuma` in the shell, then reply with exactly: ok");
+    spec.cwd = Some(common::scratch(&format!("smoke-{}", engine.name())));
+    spec.time_limit = Some(Duration::from_secs(300));
+    let first = pneuma::run(spec.clone()).unwrap();
+    assert_eq!(first.status, Status::Ok, "{:?}", first.error);
+    assert!(first.final_text.to_lowercase().contains("ok"), "{}", first.final_text);
+    assert!(first.tokens.total() > 0);
+
+    spec.prompt = "What did the command print? Reply with that one word.".into();
+    spec.resume = first.session;
+    let second = pneuma::run(spec).unwrap();
+    assert_eq!(second.status, Status::Ok, "{:?}", second.error);
+    assert!(second.final_text.contains("pneuma"), "{}", second.final_text);
+    assert_eq!(second.warning, None);
+}
+
+#[test]
+#[ignore = "calls the real Claude Code CLI"]
+fn smoke_claude_code() {
+    smoke(Engine::ClaudeCode);
+}
+
+#[test]
+#[ignore = "calls the real Codex CLI"]
+fn smoke_codex() {
+    smoke(Engine::Codex);
+}

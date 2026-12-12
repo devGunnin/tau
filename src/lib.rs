@@ -1,0 +1,26 @@
+//! Pneuma runs the Claude Code and Codex CLIs headless and stays out of the agent's way.
+//!
+//! ```no_run
+//! use pneuma::{Engine, Event, RunSpec};
+//!
+//! let run = pneuma::start(RunSpec::new(Engine::ClaudeCode, "List the files here."))?;
+//! let cancel = run.canceller(); // hand to another thread to stop the run
+//! for event in run {
+//!     if let Event::Done(done) = event {
+//!         println!("{:?}: {}", done.status, done.final_text);
+//!     }
+//! }
+//! # drop(cancel);
+//! # Ok::<(), pneuma::Error>(())
+//! ```
+
+mod claude;
+mod codex;
+mod event;
+mod process;
+mod run;
+mod spec;
+
+pub use event::{Done, Event, Status, Tokens};
+pub use run::{Canceller, Run, run, start};
+pub use spec::{Engine, Error, PREAMBLE, RunSpec};
