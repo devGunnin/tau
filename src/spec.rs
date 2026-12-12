@@ -1,5 +1,4 @@
 use std::fmt;
-use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -126,10 +125,8 @@ fn check_flag_value(name: &str, value: Option<&str>) -> Result<(), Error> {
 pub enum Error {
     /// The `RunSpec` cannot be run as given.
     Invalid(String),
-    /// The CLI could not be started, most often because it is not installed.
-    Spawn { program: PathBuf, source: io::Error },
-    /// Pneuma will not run here: the CLI is not on its subscription login, or this process
-    /// ignores SIGCHLD and so could not keep hold of the CLI's process group.
+    /// Pneuma cannot run in this process: it ignores SIGCHLD, so a CLI's process group
+    /// could not be held.
     Refused(String),
 }
 
@@ -138,21 +135,11 @@ impl fmt::Display for Error {
         match self {
             Error::Invalid(message) => write!(f, "invalid run: {message}"),
             Error::Refused(reason) => write!(f, "refused to run: {reason}"),
-            Error::Spawn { program, source } => {
-                write!(f, "could not start {}: {source}", program.display())
-            }
         }
     }
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Invalid(_) | Error::Refused(_) => None,
-            Error::Spawn { source, .. } => Some(source),
-        }
-    }
-}
+impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {

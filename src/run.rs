@@ -3,6 +3,7 @@
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::panic;
+use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -13,7 +14,7 @@ use serde_json::Value;
 use crate::claude::{self, Claude};
 use crate::codex;
 use crate::event::{Done, Event, Status, Tokens};
-use crate::login;
+use crate::login::{self, Denied};
 use crate::process;
 use crate::spec::{Engine, Error, RunSpec};
 
@@ -102,59 +103,94 @@ impl Iterator for Run {
     }
 }
 
-/// Checks the CLI's login, starts it and returns. Dropping the `Run` does not stop the CLI.
+/// Returns at once; the run checks the CLI's login, then starts it. A CLI that is refused
+/// or cannot be started ends the run `failed`. Dropping the `Run` does not stop the CLI.
 pub fn start(spec: RunSpec) -> Result<Run, Error> {
     spec.validate()?;
     if process::children_are_auto_reaped() {
         let reason = "this process ignores SIGCHLD, so a CLI's process group could not be held";
         return Err(Error::Refused(reason.into()));
     }
-    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
-    login::require_subscription(spec.engine, &program, spec.cwd.as_deref())?;
-    let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
-        Engine::ClaudeCode => {
-            (claude::args(&spec), spec.prompt.clone(), Box::new(Claude::default()), None)
-        }
-        Engine::Codex => {
-            let (parser, warning) = codex::parser(&spec);
-            (codex::args(&spec), codex::stdin_text(&spec), Box::new(parser), warning)
-        }
-    };
-    let spawn_error = |source| Error::Spawn { program: program.clone(), source };
-    let mut child =
-        process::spawn(program.as_os_str(), &args, spec.cwd.as_deref()).map_err(spawn_error)?;
-
     let (control, inbox) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
-    let run_over = match watch(&mut child, stdin_text, &control) {
-        Ok(run_over) => run_over,
-        Err(source) => {
-            // Nothing watches this CLI yet: stop it rather than leave it running unseen.
-            child.kill().and_then(|()| child.wait()).map_err(spawn_error)?;
-            return Err(spawn_error(source));
+    let watchers = control.clone();
+    let driver = thread::spawn(move || launch(spec, watchers, inbox, event_tx));
+    Ok(Run { events, control, driver, done: None })
+}
+
+/// One whole run on its own thread. Whatever happens, the last event is `Done`.
+fn launch(spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sender<Event>) {
+    let started = Instant::now();
+    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
+    let not_started = |err: io::Error| format!("could not start {}: {err}", program.display());
+    let deadline = spec.time_limit.and_then(|limit| started.checked_add(limit));
+    let stopped = || {
+        // Nothing but a cancel can be in the inbox before the CLI and its watchers exist.
+        if matches!(inbox.try_recv(), Ok(Msg::Cancel)) {
+            return Some(Status::Cancelled);
         }
+        deadline.filter(|&at| Instant::now() >= at).map(|_| Status::TimedOut)
     };
-    let driver = Driver {
-        pgid: child.id(),
-        group_lost: false,
-        child,
-        parser,
-        inbox,
-        events: event_tx,
-        engine: spec.engine,
-        started: Instant::now(),
-        time_limit: spec.time_limit,
-        open_streams: 2,
-        session: None,
-        last_text: String::new(),
+    let checked = login::require_subscription(spec.engine, &program, spec.cwd.as_deref(), &stopped);
+    let (status, error) = match checked {
+        Ok(()) => match start_cli(&spec, &program, &control) {
+            Ok(cli) => return Driver::new(cli, &spec, started, inbox, events).run(),
+            Err(err) => (Status::Failed, Some(not_started(err))),
+        },
+        Err(Denied::Refused(reason)) => (Status::Failed, Some(format!("refused to run: {reason}"))),
+        Err(Denied::NotStarted(err)) => (Status::Failed, Some(not_started(err))),
+        Err(Denied::Stopped(status)) => (status, time_limit_error(status, spec.time_limit)),
+    };
+    let done = Done {
+        status,
+        final_text: String::new(),
         tokens: Tokens::default(),
         cost_usd: None,
-        diagnostics: String::new(),
-        warning,
-        _run_over: run_over,
+        seconds: started.elapsed().as_secs_f64(),
+        session: None,
+        error,
+        warning: None,
     };
-    let driver = thread::spawn(move || driver.run());
-    Ok(Run { events, control, driver, done: None })
+    // A caller that dropped the Run has detached and wants no result.
+    let _ = events.send(Event::Done(done));
+}
+
+/// What `error` says of a run that Pneuma stopped: only a time limit needs explaining.
+fn time_limit_error(stopped: Status, limit: Option<Duration>) -> Option<String> {
+    if stopped != Status::TimedOut {
+        return None;
+    }
+    let limit = limit.expect("only a time limit times a run out");
+    Some(format!("time limit of {}s reached", limit.as_secs_f64()))
+}
+
+/// A started CLI with its output parser and the threads that watch it.
+struct Cli {
+    child: Child,
+    parser: Box<dyn Parser>,
+    warning: Option<String>,
+    run_over: PipeWriter,
+}
+
+fn start_cli(spec: &RunSpec, program: &Path, control: &Sender<Msg>) -> io::Result<Cli> {
+    let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
+        Engine::ClaudeCode => {
+            (claude::args(spec), spec.prompt.clone(), Box::new(Claude::default()), None)
+        }
+        Engine::Codex => {
+            let (parser, warning) = codex::parser(spec);
+            (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
+        }
+    };
+    let mut child = process::spawn(program.as_os_str(), &args, spec.cwd.as_deref())?;
+    match watch(&mut child, stdin_text, control) {
+        Ok(run_over) => Ok(Cli { child, parser, warning, run_over }),
+        Err(err) => {
+            // Nothing watches this CLI yet: stop it rather than leave it running unseen.
+            child.kill().and_then(|()| child.wait())?;
+            Err(err)
+        }
+    }
 }
 
 /// Runs to the end and returns the result, for callers that need no live events.
@@ -257,6 +293,34 @@ struct Driver {
 }
 
 impl Driver {
+    fn new(
+        cli: Cli,
+        spec: &RunSpec,
+        started: Instant,
+        inbox: Receiver<Msg>,
+        events: Sender<Event>,
+    ) -> Driver {
+        Driver {
+            pgid: cli.child.id(),
+            group_lost: false,
+            child: cli.child,
+            parser: cli.parser,
+            inbox,
+            events,
+            engine: spec.engine,
+            started,
+            time_limit: spec.time_limit,
+            open_streams: 2,
+            session: None,
+            last_text: String::new(),
+            tokens: Tokens::default(),
+            cost_usd: None,
+            diagnostics: String::new(),
+            warning: cli.warning,
+            _run_over: cli.run_over,
+        }
+    }
+
     fn run(mut self) {
         let stopped = self.pump_until_exit();
         if stopped.is_some() {
@@ -402,11 +466,7 @@ impl Driver {
     fn finish(&self, stopped: Option<Status>, exit: io::Result<ExitStatus>) -> Done {
         let verdict = self.parser.verdict();
         let (status, error) = match (stopped, &exit, verdict) {
-            (Some(Status::TimedOut), ..) => {
-                let limit = self.time_limit.expect("only a time limit times a run out");
-                (Status::TimedOut, Some(format!("time limit of {}s reached", limit.as_secs_f64())))
-            }
-            (Some(status), ..) => (status, None),
+            (Some(status), ..) => (status, time_limit_error(status, self.time_limit)),
             (None, Ok(exit), Some(Ok(_))) if exit.success() => (Status::Ok, None),
             (None, ..) => (Status::Failed, Some(self.failure(&exit, verdict))),
         };

@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use common::{fake_dir, is_alive, recorded_pid, scratch, scratch_path, send_signal, wait_until};
 use pneuma::{Event, Status, Tokens};
@@ -192,7 +193,7 @@ fn api_keys_are_not_passed_to_the_cli() {
 for name in ANTHROPIC_API_KEY OPENAI_API_KEY PNEUMA_TEST_MARKER; do
   eval "[ -n \"\${$name+set}\" ]" && echo "$1 $name" >> seen.txt
 done
-[ "$1" = auth ] && echo '{"authMethod":"claude.ai","apiProvider":"firstParty"}' && exit 0
+[ "$1" = auth ] && echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' && exit 0
 cat > /dev/null
 "#;
     fs::write(fakes.join("claude"), script).unwrap();
@@ -211,20 +212,39 @@ cat > /dev/null
 
 #[test]
 fn a_cli_that_is_not_on_its_subscription_login_is_refused_and_never_run() {
-    for engine in ["claude-code", "codex"] {
-        let test = format!("cli-api-login-{engine}");
+    for (engine, login) in
+        [("claude-code", "api"), ("codex", "api"), ("claude-code", "failing"), ("codex", "failing")]
+    {
+        let test = format!("cli-login-{login}-{engine}");
         let mut command = pneuma(&test, &["--engine", engine, "--model", "m", "ok"]);
-        fs::write(scratch_path(&test).join("api-login"), "").unwrap();
+        fs::write(scratch_path(&test).join("login"), login).unwrap();
         let output = command.output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{engine}");
+        assert_eq!(output.status.code(), Some(1), "{test}");
         let result = done(&output);
         assert_eq!(result.status, Status::Failed);
         let error = result.error.unwrap();
         assert!(error.starts_with("refused to run: "), "{error}");
         assert!(error.ends_with("Pneuma runs a CLI on its subscription login only"), "{error}");
         assert!(!error.contains("sk-fake"), "{error}");
-        assert!(!scratch_path(&test).join("args.txt").exists(), "{engine}: the CLI was run");
+        assert!(!scratch_path(&test).join("args.txt").exists(), "{test}: the CLI was run");
     }
+}
+
+#[test]
+fn a_stop_signal_during_the_login_check_stops_it_and_prints_done() {
+    let test = "cli-slow-login";
+    let mut command = pneuma(test, &["--engine", "claude-code", "--model", "m", "ok"]);
+    fs::write(scratch_path(test).join("login"), "slow").unwrap();
+    let started = Instant::now();
+    let child = command.spawn().unwrap();
+    let status_command = recorded_pid(&scratch_path(test), "status.pid");
+    send_signal(child.id(), "-TERM");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(done(&output).status, Status::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    wait_until(|| !is_alive(status_command));
+    assert!(!scratch_path(test).join("args.txt").exists(), "the CLI was run");
 }
 
 #[cfg(target_os = "linux")]
@@ -232,7 +252,9 @@ fn a_cli_that_is_not_on_its_subscription_login_is_refused_and_never_run() {
 fn a_stop_signal_while_the_prompt_is_read_still_prints_done() {
     const SIGTERM_BIT: u64 = 1 << (libc::SIGTERM - 1);
     let mut command = pneuma("cli-early-stop", &["--engine", "claude-code", "--model", "m", "-"]);
-    let child = command.stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    // Held open to the end: the prompt never arrives, so only the signal can end the wait.
+    let stdin = child.stdin.take().unwrap();
     let status_file = format!("/proc/{}/status", child.id());
     wait_until(|| {
         let status = fs::read_to_string(&status_file).unwrap();
@@ -240,8 +262,8 @@ fn a_stop_signal_while_the_prompt_is_read_still_prints_done() {
         u64::from_str_radix(caught.trim(), 16).unwrap() & SIGTERM_BIT != 0
     });
     send_signal(child.id(), "-TERM");
-    // Stdin stays open until here: the prompt never arrived.
     let output = child.wait_with_output().unwrap();
+    drop(stdin);
     assert_eq!(output.status.code(), Some(130));
     assert_eq!(events(&output).len(), 1);
     assert_eq!(done(&output).status, Status::Cancelled);

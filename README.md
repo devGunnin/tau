@@ -6,7 +6,8 @@ out of the agent's way: no rules, no reminders, no extra tools, no permission pr
 
 Models are used only through the CLIs' own subscription login, and Pneuma never reads or
 writes credentials. Before each run it asks the CLI how it is logged in (`claude auth
-status`, `codex login status`) and refuses to run unless that is the subscription login. It
+status`, `codex login status`) and refuses to run unless the answer is a successful report
+of the subscription login. It
 also withholds the variables that would switch a CLI to an API key or a cloud provider
 (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
 `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `OPENAI_API_KEY`, `CODEX_API_KEY`) and
@@ -37,7 +38,7 @@ pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
 | `--effort` | Passed to the CLI as given. Left out, the CLI's own default applies. |
 | `--cwd` | Where the agent works. Default: the current directory. |
 | `--resume` | The `session` of an earlier `done` line, to continue that conversation. |
-| `--time-limit` | Seconds (decimals allowed) after which the run is stopped. Default: none. |
+| `--time-limit` | Seconds (decimals allowed) after which the run is stopped, login check included. Default: none. |
 | `--extra-system` | Your text for the system prompt. |
 | `PROMPT` | One argument. `-` reads the prompt from stdin, for prompts too long for an argument. |
 
@@ -96,8 +97,9 @@ A bad command line exits 2 with a message on stderr and prints no JSON.
 
 SIGINT, SIGTERM or SIGHUP to `pneuma`, or the time limit, stops the whole process tree: the
 CLI runs in its own process group, which gets SIGTERM, then SIGKILL after 3 seconds.
-`done` is still printed, also when the signal comes before the CLI was started. A process
-that moved itself to another group or session escapes.
+`done` is still printed, also when the signal comes before the CLI was started: while the
+prompt is read or the login is checked. A process that moved itself to another group or
+session escapes.
 
 When the CLI exits by itself, Pneuma signals nothing: what the agent left running in the
 background keeps running. If stdout is closed while a run is going, the run is cancelled.
@@ -156,12 +158,12 @@ for event in run {
 | Item | What it is |
 | --- | --- |
 | `RunSpec` | `engine`, `prompt`, and optional `model`, `effort`, `cwd`, `resume`, `time_limit`, `extra_system`, `program` (a CLI binary other than the one on `PATH`). |
-| `start(spec) -> Result<Run, Error>` | Checks the CLI's login, starts it and returns. |
+| `start(spec) -> Result<Run, Error>` | Returns at once. The run checks the CLI's login, then starts it; a CLI that is refused or missing ends the run `failed`. |
 | `run(spec) -> Result<Done, Error>` | Starts it and waits for the result. |
 | `Run` | An iterator of `Event`, ending with `Event::Done`. `canceller()`, `cancel()`, `wait() -> Done` (also after the events were read). Dropping it does not stop the CLI. |
 | `Event` | `Session`, `Text`, `Tool`, `Usage`, `Done`: the JSON lines above, via serde. |
 | `Done` | `status`, `final_text`, `tokens`, `cost_usd`, `seconds`, `session`, `error`, `warning`. |
-| `Error` | `Invalid` (the spec cannot be run), `Refused` (the CLI is not on its subscription login, or the host process ignores SIGCHLD) or `Spawn` (the CLI could not be started). |
+| `Error` | `Invalid` (the spec cannot be run) or `Refused` (the host process ignores SIGCHLD). Nothing was started. |
 | `PREAMBLE` | The text quoted above. |
 
 ## Limits

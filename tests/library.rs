@@ -158,17 +158,60 @@ fn wait_returns_the_result_after_the_events_were_read() {
 }
 
 #[test]
-fn a_cli_on_an_api_key_login_is_refused_before_it_runs() {
-    for (engine, test) in [(Engine::ClaudeCode, "claude-api"), (Engine::Codex, "codex-api")] {
-        let spec = fake_spec(engine, test, "ok");
+fn a_cli_off_its_subscription_login_is_refused_and_never_run() {
+    for (engine, login) in [
+        (Engine::ClaudeCode, "api"),
+        (Engine::Codex, "api"),
+        (Engine::ClaudeCode, "failing"),
+        (Engine::Codex, "failing"),
+    ] {
+        let test = format!("{}-login-{login}", engine.name());
+        let spec = fake_spec(engine, &test, "ok");
         let dir = spec.cwd.clone().unwrap();
-        fs::write(dir.join("api-login"), "").unwrap();
-        let Err(Error::Refused(reason)) = pneuma::start(spec) else {
-            panic!("{test}: expected the run to be refused")
-        };
-        assert!(reason.ends_with("subscription login only"), "{reason}");
+        fs::write(dir.join("login"), login).unwrap();
+        let done = pneuma::run(spec).unwrap();
+        assert_eq!(done.status, Status::Failed, "{test}");
+        let error = done.error.unwrap();
+        assert!(error.starts_with("refused to run: "), "{error}");
+        assert!(error.ends_with("subscription login only"), "{error}");
         assert!(!dir.join("args.txt").exists(), "{test}: the CLI was run");
     }
+}
+
+#[test]
+fn the_login_check_can_be_cancelled_and_obeys_the_time_limit() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-slow-login-cancel", "ok");
+    let dir = spec.cwd.clone().unwrap();
+    fs::write(dir.join("login"), "slow").unwrap();
+    let run = pneuma::start(spec).unwrap();
+    let status_command = recorded_pid(&dir, "status.pid");
+    run.cancel();
+    let done = run.wait();
+    assert_eq!((done.status, done.error), (Status::Cancelled, None));
+    wait_until(|| !is_alive(status_command));
+
+    let mut spec = fake_spec(Engine::ClaudeCode, "claude-slow-login-limit", "ok");
+    let dir = spec.cwd.clone().unwrap();
+    fs::write(dir.join("login"), "slow").unwrap();
+    spec.time_limit = Some(Duration::from_millis(200));
+    let done = pneuma::run(spec).unwrap();
+    assert_eq!(done.status, Status::TimedOut);
+    assert_eq!(done.error.as_deref(), Some("time limit of 0.2s reached"));
+    assert!(done.seconds < 3.0, "{}", done.seconds);
+    assert!(!dir.join("args.txt").exists(), "the CLI was run");
+}
+
+#[test]
+fn a_process_left_by_the_login_check_does_not_hold_the_run_up() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-login-helper", "ok theta");
+    let dir = spec.cwd.clone().unwrap();
+    fs::write(dir.join("login"), "helper").unwrap();
+    let done = pneuma::run(spec).unwrap();
+    assert_eq!(done.status, Status::Ok, "{:?}", done.error);
+    assert!(done.seconds < 3.0, "{}", done.seconds);
+    let helper = recorded_pid(&dir, "helper.pid");
+    assert!(is_alive(helper), "the helper that held the status pipes is gone");
+    send_signal(helper, "-KILL");
 }
 
 #[test]
@@ -239,17 +282,17 @@ fn many_runs_in_parallel_stay_separate() {
 }
 
 #[test]
-fn a_missing_cli_and_a_bad_spec_are_errors_before_anything_runs() {
+fn a_missing_cli_fails_the_run_and_a_bad_spec_is_an_error() {
     let mut spec = RunSpec::new(Engine::Codex, "hi");
     spec.program = Some("/no/such/pneuma-cli".into());
-    let Err(Error::Spawn { program, .. }) = pneuma::start(spec) else {
-        panic!("expected a spawn error")
-    };
-    assert_eq!(program.to_str(), Some("/no/such/pneuma-cli"));
+    let done = pneuma::run(spec).unwrap();
+    assert_eq!(done.status, Status::Failed);
+    assert!(done.error.unwrap().starts_with("could not start /no/such/pneuma-cli: "));
 
     let Err(err) = pneuma::run(RunSpec::new(Engine::Codex, " ")) else {
         panic!("expected an error")
     };
+    assert!(matches!(err, Error::Invalid(_)));
     assert_eq!(err.to_string(), "invalid run: the prompt is empty");
 }
 

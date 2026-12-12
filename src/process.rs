@@ -7,6 +7,7 @@ use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// Withheld from the CLIs: each would move a run off the subscription login.
 const NON_SUBSCRIPTION_VARS: [&str; 7] = [
@@ -88,6 +89,31 @@ pub(crate) fn children_are_auto_reaped() -> bool {
     let rc = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) };
     assert_eq!(rc, 0, "reading the SIGCHLD disposition cannot fail");
     action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0
+}
+
+/// Waits at most `patience` and says which of the streams have data or have closed.
+/// A stream given as `None` is never ready.
+pub(crate) fn readable_within(
+    streams: [Option<RawFd>; 2],
+    patience: Duration,
+) -> io::Result<[bool; 2]> {
+    assert!(streams.iter().flatten().all(|&fd| fd >= 0), "open descriptors only");
+    // poll skips a negative descriptor, which is how a stream that has ended is left out.
+    let watch =
+        |fd: Option<RawFd>| libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 };
+    let mut fds = streams.map(watch);
+    let millis = libc::c_int::try_from(patience.as_millis()).unwrap_or(libc::c_int::MAX);
+    loop {
+        // SAFETY: `fds` is a live array of exactly the two entries the call is told about.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        if rc >= 0 {
+            return Ok(fds.map(|fd| fd.revents != 0));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 /// Blocks until `stream` has data or has closed (`true`), or `run_over` has hung up

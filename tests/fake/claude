@@ -1,13 +1,18 @@
 #!/bin/sh
 # Fake Claude Code CLI for tests. It records its arguments and prompt in the working
 # directory; the first word of the prompt (read from stdin) picks the behaviour.
-# A file named `api-login` in the working directory makes it report an API-key login.
+# A file named `login` in the working directory changes what `auth status` does: `api`
+# reports an API-key login, `failing` exits 1 after a valid report, `slow` never answers
+# and `helper` leaves a background process holding the output open.
 if [ "$1 $2" = "auth status" ]; then
-  if [ -e api-login ]; then
-    echo '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}'
-  else
-    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"someone@example.com"}'
-  fi
+  login=$(cat login 2>/dev/null)
+  method=claude.ai
+  [ "$login" = api ] && method=api_key
+  [ "$login" = slow ] && { echo $$ > status.pid; sleep 20; }
+  [ "$login" = helper ] && { sleep 20 & echo $! > helper.pid; }
+  echo "warning: diagnostics that are not part of the report" >&2
+  printf '{"loggedIn":true,"authMethod":"%s","apiProvider":"firstParty","email":"someone@example.com"}\n' "$method"
+  [ "$login" = failing ] && exit 1
   exit 0
 fi
 printf '%s\n' "$@" > args.txt
