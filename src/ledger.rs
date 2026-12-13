@@ -326,14 +326,9 @@ impl Ledger {
                     .map_err(|e| format!("writing state: {e}"))?;
             }
             let line = Bytes::from(line);
-            self.streams.retain(|tx| match tx.try_send(line.clone()) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    eprintln!("pneuma: closing slow /events stream, queue full");
-                    false
-                }
-            });
+            // Close a full stream so its reader can reconnect and replay the journal.
+            // Never block or panic on stderr between a durable append and applying it.
+            self.streams.retain(|tx| tx.try_send(line.clone()).is_ok());
         }
         self.apply(change);
         Ok(())
@@ -369,6 +364,9 @@ impl Ledger {
                     }
                     run.cancelled = true;
                     if let Some(done) = run.done.as_mut() {
+                        if done.status == Status::Ok {
+                            self.ready.append(&mut run.dependents);
+                        }
                         done.status = Status::Cancelled;
                     }
                     stack.extend_from_slice(&run.children);
@@ -403,6 +401,9 @@ impl Ledger {
             assert!(run.open > 0);
             run.open -= 1;
             if run.open == 0 {
+                if run.done.is_some() {
+                    run.dependents = Vec::new();
+                }
                 if let Some(closed) = run.closed.take() {
                     closed.notify_waiters();
                 }
@@ -426,13 +427,18 @@ impl Ledger {
         if !run.started {
             run.release_inputs();
         }
-        for dependent in std::mem::take(&mut run.dependents) {
+        let dependents = std::mem::take(&mut run.dependents);
+        for &dependent in &dependents {
             let next = &mut self.runs[dependent];
             assert!(next.remaining > 0);
             next.remaining -= 1;
             if (failed || next.remaining == 0) && next.done.is_none() {
                 self.ready.push(dependent);
             }
+        }
+        // A successful engine can still be cancelled while its children are running.
+        if !failed && self.runs[key].open > 0 {
+            self.runs[key].dependents = dependents;
         }
         if self.stopping {
             self.stops.send_replace(());
@@ -455,8 +461,10 @@ impl Ledger {
         let mut remaining = 0;
         for &dep in &dependencies {
             let dependency = &mut self.runs[dep];
-            if dependency.done.is_none() {
+            if dependency.open > 0 {
                 dependency.dependents.push(key);
+            }
+            if dependency.done.is_none() {
                 remaining += 1;
             }
         }
@@ -639,6 +647,25 @@ mod tests {
         finish(&mut ledger, "end", Status::Blocked);
         finish(&mut ledger, "c", Status::Ok);
         assert!(ledger.ready.is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_success_with_live_children_wakes_pending_dependents() {
+        let mut ledger = Ledger::open(None).unwrap();
+        ledger.register(job("root", None, 0)).unwrap();
+        ledger.register(job("child", Some("root"), 1)).unwrap();
+        ledger.register(job("slow", None, 0)).unwrap();
+        let done =
+            Done { status: Status::Ok, ..crate::unstarted(Status::Failed, None, Instant::now()) };
+        ledger.commit(Change::Finished { id: "root".into(), done, ts: now() }).unwrap();
+        let mut follow_up = job("next", None, 0);
+        follow_up.after = vec!["root".into(), "slow".into()];
+        let key = ledger.register(follow_up).unwrap();
+        ledger.ready.clear();
+
+        ledger.cancel("root".into(), None).unwrap();
+        assert_eq!(ledger.get("root").unwrap().done.as_ref().unwrap().status, Status::Cancelled);
+        assert!(ledger.ready.contains(&key), "the follow-up must block without waiting for slow");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use pneuma::{Done, Event, Lineage, RunSpec, Status};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 use crate::client::RUN_KEY_HEADER;
@@ -24,18 +24,46 @@ use crate::{random_id, unstarted};
 
 #[derive(Clone)]
 pub struct Bus {
-    pub url: String,
+    url: String,
     ledger: Arc<Mutex<Ledger>>,
 }
 
-type Output = mpsc::Sender<String>;
+pub struct Server {
+    pub url: String,
+    bus: Bus,
+    stop: Arc<Notify>,
+    drained: std::sync::mpsc::Receiver<()>,
+}
+
+impl Server {
+    pub fn shutdown(self) -> Result<(), String> {
+        self.bus.shutdown()?;
+        self.bus.lock().streams.clear();
+        self.stop.notify_one();
+        // Agora allows six seconds including the engine's three-second stop and two-second drain.
+        match self.drained.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("pneuma: closing outstanding HTTP requests at shutdown");
+                Ok(())
+            }
+            Err(err) => Err(format!("bus stopped while draining responses: {err}")),
+        }
+    }
+}
+
+struct Output {
+    tx: mpsc::Sender<String>,
+    tail: oneshot::Sender<(String, Vec<Event>)>,
+}
+
 type Reply = Result<Response, (StatusCode, String)>;
 
 fn bad(message: String) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, message)
 }
 
-pub fn start(listen: &str, path: Option<&Path>) -> Result<Bus, String> {
+pub fn start(listen: &str, path: Option<&Path>) -> Result<Server, String> {
     let listener = TcpListener::bind(listen).map_err(|e| format!("listen on {listen}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -51,13 +79,21 @@ pub fn start(listen: &str, path: Option<&Path>) -> Result<Bus, String> {
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
     bus.resume()?;
     drop(_guard);
-    let handle = bus.clone();
+    let stop = Arc::new(Notify::new());
+    let shutdown = stop.clone().notified_owned();
+    let (finished, drained) = std::sync::mpsc::channel();
+    let handle = Server { url: bus.url.clone(), bus: bus.clone(), stop, drained };
     std::thread::Builder::new()
         .spawn(move || {
             runtime.block_on(async move {
-                if let Err(e) = axum::serve(listener, routes(bus, &token)).await {
+                if let Err(e) = axum::serve(listener, routes(bus, &token))
+                    .with_graceful_shutdown(shutdown)
+                    .await
+                {
                     fatal(e.to_string());
                 }
+                // A shutdown deadline may already have expired.
+                let _ = finished.send(());
             })
         })
         .map_err(|e| format!("start bus thread: {e}"))?;
@@ -92,7 +128,9 @@ async fn events(State(bus): State<Bus>) -> Response {
     let (tx, rx) = mpsc::channel(128);
     let mut ledger = bus.lock();
     ledger.streams.retain(|tx| !tx.is_closed());
-    ledger.streams.push(tx);
+    if !ledger.stopping {
+        ledger.streams.push(tx);
+    }
     stream(rx)
 }
 
@@ -139,7 +177,7 @@ async fn inbox(State(bus): State<Bus>, Json(target): Json<Target>) -> Reply {
                     ledger.commit(Change::Consume { id: target.id.clone() }).map_err(bad)?;
                     return Ok(result);
                 }
-                if timeout == Some(Duration::ZERO) {
+                if ledger.stopping || timeout == Some(Duration::ZERO) {
                     return Ok(Json(json!([])).into_response());
                 }
                 ledger.readers.entry(target.id.clone()).or_default().clone().notified_owned()
@@ -202,25 +240,37 @@ async fn register(State(bus): State<Bus>, Json(job): Json<Job>) -> Reply {
         return Ok(Json(id).into_response());
     }
     let (tx, rx) = mpsc::channel(64);
-    bus.schedule(&mut ledger, Some((key, tx.clone()))).map_err(bad)?;
+    let (tail, pending) = oneshot::channel();
+    let output = Output { tx: tx.clone(), tail };
+    bus.schedule(&mut ledger, Some((key, output))).map_err(bad)?;
     drop(ledger);
     tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = bus.wait_for_tree(key) => {
-                let record = bus.lock().record(key).expect("tree closed");
-                // The client may have gone away since the engine stopped.
-                let _ = tx.send(format!("{record}\n")).await;
-            }
-            _ = tx.closed() => {
-                let target = CancelTarget { id, run: Some(key) };
-                if let Err((_, e)) = cancel(State(bus.clone()), Json(target)).await {
-                    fatal(e);
+        let deliver = async {
+            if let Ok((first, rest)) = pending.await {
+                tx.send(first).await?;
+                for event in rest {
+                    tx.send(event_line(&event)).await?;
                 }
             }
+            bus.wait_for_tree(key).await;
+            let record = bus.lock().record(key).expect("tree closed");
+            tx.send(format!("{record}\n")).await
+        };
+        tokio::select! {
+            biased;
+            result = deliver => if result.is_ok() { return; },
+            _ = tx.closed() => {}
+        }
+        let target = CancelTarget { id, run: Some(key) };
+        if let Err((_, e)) = cancel(State(bus), Json(target)).await {
+            fatal(e);
         }
     });
     Ok(([(RUN_KEY_HEADER, key.to_string())], stream(rx)).into_response())
+}
+
+fn event_line(event: &Event) -> String {
+    serde_json::to_string(event).expect("events serialize") + "\n"
 }
 
 impl Bus {
@@ -233,6 +283,9 @@ impl Bus {
         let mut changes = {
             let mut ledger = self.lock();
             ledger.stopping = true;
+            for (_, waiting) in ledger.readers.drain() {
+                waiting.notify_waiters();
+            }
             for (key, run) in ledger.runs.iter().enumerate() {
                 if run.started && run.done.is_none() {
                     active.push(key);
@@ -282,7 +335,11 @@ impl Bus {
         self.schedule(&mut ledger, None)
     }
 
-    fn schedule(&self, ledger: &mut Ledger, output: Option<(usize, Output)>) -> Result<(), String> {
+    fn schedule(
+        &self,
+        ledger: &mut Ledger,
+        mut output: Option<(usize, Output)>,
+    ) -> Result<(), String> {
         if ledger.stopping {
             return Ok(());
         }
@@ -307,40 +364,91 @@ impl Bus {
             if dependencies().any(Option::is_none) {
                 continue;
             }
-            let job = &run.job;
-            debug_assert!(!run.cancelled && run.cancel.is_none());
-            let mut spec = job.spec.clone();
-            spec.lineage = Some(Lineage {
-                bus: self.url.clone(),
-                id: id.clone(),
-                parent: job.parent.clone(),
-                depth: job.depth,
-                max_depth: job.max_depth,
-            });
-            ledger.commit(Change::Started { id: id.clone() })?;
-            let tx = output.as_ref().filter(|(target, _)| *target == key).map(|(_, tx)| tx.clone());
-            let bus = self.clone();
-            let runtime = tokio::runtime::Handle::current();
-            let worker = std::thread::Builder::new().spawn(move || {
-                let _guard = runtime.enter();
-                bus.drive(key, spec, tx);
-            });
-            if let Err(err) = worker {
-                let error = format!("start bus worker: {err}");
-                let done = unstarted(Status::Failed, Some(error), Instant::now());
-                ledger.commit(Change::Finished { id, done, ts: now() })?;
-            }
+            let tx = if output.as_ref().is_some_and(|(target, _)| *target == key) {
+                output.take().map(|(_, tx)| tx)
+            } else {
+                None
+            };
+            self.start_worker(ledger, key, id, tx)?;
         }
         Ok(())
     }
 
-    fn forward(&self, key: usize, tx: &Output, line: String) -> bool {
-        let line = match tx.try_send(line) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(mpsc::error::TrySendError::Full(line)) => line,
-        };
-        // A client that stops reading must not prevent cancellation or journal cleanup.
+    fn start_worker(
+        &self,
+        ledger: &mut Ledger,
+        key: usize,
+        id: String,
+        tx: Option<Output>,
+    ) -> Result<(), String> {
+        let run = &ledger.runs[key];
+        let job = &run.job;
+        debug_assert_eq!(id, job.id);
+        debug_assert!(!run.started && run.done.is_none());
+        debug_assert!(!run.cancelled && run.cancel.is_none());
+        let mut spec = job.spec.clone();
+        spec.lineage = Some(Lineage {
+            bus: self.url.clone(),
+            id: id.clone(),
+            parent: job.parent.clone(),
+            depth: job.depth,
+            max_depth: job.max_depth,
+        });
+        ledger.commit(Change::Started { id: id.clone() })?;
+        let bus = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let _guard = runtime.enter();
+            bus.drive(key, spec, tx);
+        });
+        if let Err(err) = worker {
+            let error = format!("start bus worker: {err}");
+            let done = unstarted(Status::Failed, Some(error), Instant::now());
+            ledger.commit(Change::Finished { id, done, ts: now() })?;
+        }
+        Ok(())
+    }
+
+    fn forward(
+        &self,
+        key: usize,
+        output: Output,
+        run: &mut pneuma::Run,
+        deadline: Option<Instant>,
+    ) {
+        for event in run.by_ref() {
+            if matches!(event, Event::Done(_)) {
+                return;
+            }
+            let line = event_line(&event);
+            let line = match output.tx.try_send(line) {
+                Ok(()) => continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => return run.cancel(),
+                Err(mpsc::error::TrySendError::Full(line)) => line,
+            };
+            if let Some(permit) = self.wait_for_space(key, &output.tx, deadline) {
+                permit.send(line);
+                continue;
+            }
+            if output.tx.is_closed() {
+                return run.cancel();
+            }
+            // A stopped engine must be journalled even if the reader stalls. Hand its
+            // remaining events to the response task, ahead of the tree result.
+            let rest = run.by_ref().take_while(|event| !matches!(event, Event::Done(_))).collect();
+            if output.tail.send((line, rest)).is_err() {
+                debug_assert!(output.tx.is_closed());
+            }
+            return;
+        }
+    }
+
+    fn wait_for_space<'a>(
+        &self,
+        key: usize,
+        tx: &'a mpsc::Sender<String>,
+        deadline: Option<Instant>,
+    ) -> Option<mpsc::Permit<'a, String>> {
         let mut stops = self.lock().stops.subscribe();
         let cancelled = async {
             loop {
@@ -354,14 +462,22 @@ impl Bus {
             }
         };
         tokio::runtime::Handle::current().block_on(async {
+            let stopped = async {
+                if let Some(at) = deadline {
+                    let _ = tokio::time::timeout_at(at.into(), cancelled).await;
+                } else {
+                    cancelled.await;
+                }
+            };
             tokio::select! {
-                result = tx.send(line) => result.is_ok(),
-                _ = cancelled => false,
+                result = tx.reserve() => result.ok(),
+                _ = stopped => None,
             }
         })
     }
 
     fn execute(&self, key: usize, spec: RunSpec, output: Option<Output>) -> Done {
+        let deadline = spec.time_limit.and_then(|limit| Instant::now().checked_add(limit));
         let mut run = {
             let mut ledger = self.lock();
             let entry = &ledger.runs[key];
@@ -380,17 +496,8 @@ impl Bus {
                 }
             }
         };
-        if let Some(tx) = output {
-            for event in run.by_ref() {
-                if matches!(event, Event::Done(_)) {
-                    break;
-                }
-                let line = serde_json::to_string(&event).expect("events serialize") + "\n";
-                if !self.forward(key, &tx, line) {
-                    run.cancel();
-                    break;
-                }
-            }
+        if let Some(output) = output {
+            self.forward(key, output, &mut run, deadline);
         }
         run.wait()
     }
@@ -460,9 +567,10 @@ mod tests {
         let bus = test_bus();
         let key = add_run(&bus, "stalled");
         let (tx, mut rx) = mpsc::channel(1);
-        assert!(bus.forward(key, &tx, "first".into()));
+        tx.try_send("first".into()).unwrap();
         let writer = bus.clone();
-        let task = tokio::task::spawn_blocking(move || writer.forward(key, &tx, "second".into()));
+        let task =
+            tokio::task::spawn_blocking(move || writer.wait_for_space(key, &tx, None).is_some());
         tokio::time::timeout(Duration::from_secs(2), async {
             while bus.lock().stops.receiver_count() == 0 {
                 tokio::task::yield_now().await;
@@ -474,6 +582,46 @@ mod tests {
         .unwrap();
         assert_eq!(rx.try_recv().unwrap(), "first");
         assert!(rx.is_closed());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stalled_reader_can_drain_every_event_after_the_deadline() {
+        let bus = test_bus();
+        let key = add_run(&bus, "slow");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (tail, pending) = oneshot::channel();
+        let dir = std::env::temp_dir().join(random_id().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let mut spec = RunSpec::new(pneuma::Engine::ClaudeCode, "ok");
+        spec.program = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake/claude"));
+        spec.cwd = Some(dir.clone());
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut run = pneuma::start(spec).unwrap();
+            bus.forward(key, Output { tx, tail }, &mut run, Some(Instant::now()));
+            run.wait()
+        });
+        let done = tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(done.status, Status::Ok);
+        let queued = rx.try_recv().unwrap();
+        let (first, rest) = pending.await.unwrap();
+        let event = |line: &str| serde_json::from_str::<Event>(line).unwrap();
+        assert!(matches!(event(&queued), Event::Session { .. }));
+        assert!(matches!(event(&first), Event::Text { .. }));
+        assert!(matches!(
+            rest.as_slice(),
+            [
+                Event::Tool { .. },
+                Event::Usage { .. },
+                Event::Text { .. },
+                Event::Usage { .. },
+                Event::Usage { .. }
+            ]
+        ));
+        assert_eq!(
+            rest.last(),
+            Some(&Event::Usage { tokens: done.tokens, cost_usd: Some(0.0125) })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

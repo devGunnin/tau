@@ -348,6 +348,31 @@ fn cancel_stops_running_and_pending_descendants() {
 }
 
 #[test]
+fn shutdown_flushes_the_result_to_a_foreground_reader() {
+    let dir = scratch("bus-foreground-stop");
+    let mut bus = Server::start(&dir);
+    let mut run = bus
+        .client(
+            &dir,
+            &["run", "--engine", "claude-code", "--model", "m", "--effort", "high", "hang"],
+        )
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(run.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().contains("session"));
+    common::send_signal(bus.process.id(), "-TERM");
+    wait_until(|| bus.process.try_wait().unwrap().is_some());
+    let events: Vec<Value> =
+        lines.map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+    let result = events.last().unwrap();
+    assert_eq!(result["type"], "done");
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(run.wait().unwrap().code(), Some(130));
+    let log = values(&fs::read_to_string(dir.join("ledger")).unwrap());
+    assert_eq!(log.last().unwrap()["done"]["tokens"], result["tokens"]);
+}
+
+#[test]
 fn stopping_the_server_stops_engines_and_preserves_pending_jobs_for_replay() {
     let dir = scratch("bus-stop");
     let mut bus = Server::start(&dir);
