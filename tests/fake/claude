@@ -1,0 +1,115 @@
+#!/bin/sh
+# Fake Claude Code CLI for tests. It records its arguments and prompt in the working
+# directory; the first word of the prompt (read from stdin) picks the behaviour.
+# A file named `login` in the working directory changes what `auth status` does: `api`
+# reports an API-key login, `failing` exits 1 after a valid report, `slow` never answers
+# `helper` leaves a process holding the output open, and `gated` waits for a file.
+if [ "$1 $2" = "auth status" ]; then
+  login=$(cat login 2>/dev/null)
+  method=claude.ai
+  [ "$login" = api ] && method=api_key
+  [ "$login" = slow ] && { echo $$ > status.pid; sleep 20; }
+  if [ "$login" = gated ]; then
+    echo $$ > status.pid
+    attempts=0
+    while [ ! -f continue-login ]; do
+      [ "$attempts" -lt 300 ] || exit 1
+      attempts=$((attempts + 1))
+      sleep 0.01
+    done
+  fi
+  [ "$login" = helper ] && { sleep 20 & echo $! > helper.pid; }
+  echo "warning: diagnostics that are not part of the report" >&2
+  printf '{"loggedIn":true,"authMethod":"%s","apiProvider":"firstParty","email":"someone@example.com"}\n' "$method"
+  [ "$login" = failing ] && exit 1
+  exit 0
+fi
+printf '%s\n' "$@" > args.txt
+session=11111111-1111-4111-8111-111111111111
+for arg in "$@"; do
+  case $arg in --resume=*) session=${arg#--resume=} ;; esac
+done
+prompt=$(cat)
+printf '%s' "$prompt" > prompt.txt
+mode=${prompt%% *}
+
+init() {
+  printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake"}\n' "$session"
+}
+tool_call() {
+  printf '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo hi","description":"Print hi"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":17}},"session_id":"%s"}\n' "$session"
+  printf '{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"hi"}]},"session_id":"%s"}\n' "$session"
+}
+answer() {
+  printf '{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"%s"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":3}},"session_id":"%s"}\n' "$1" "$session"
+}
+result() {
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s","total_cost_usd":0.0125,"usage":{"input_tokens":4,"cache_creation_input_tokens":20,"cache_read_input_tokens":200,"output_tokens":80},"modelUsage":{"fake":{"inputTokens":4,"outputTokens":80,"cacheReadInputTokens":200,"cacheCreationInputTokens":20}}}\n' "$1" "$session"
+}
+complete() {
+  init
+  tool_call
+  answer "reply: $prompt"
+  result "reply: $prompt"
+}
+
+case $mode in
+  count)
+    init
+    result "${#prompt}"
+    ;;
+  fail)
+    init
+    printf '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","session_id":"%s"}\n' "$session"
+    exit 1
+    ;;
+  crash)
+    init
+    echo "boom: something broke" >&2
+    exit 3
+    ;;
+  silent)
+    ;;
+  noise)
+    init
+    echo "plain text, not JSON"
+    echo '{"type":"event_from_the_future","detail":1}'
+    echo '[1,2,3]'
+    answer "reply: $prompt"
+    result "reply: $prompt"
+    ;;
+  flood)
+    # More output than is read within a short time limit, then a late successful result.
+    init
+    yes "$(answer flood)" | head -n 60000
+    sleep 0.05
+    result "flooded"
+    ;;
+  hang)
+    init
+    answer "working on it"
+    sleep 20 &
+    wait
+    ;;
+  stubborn)
+    trap '' TERM
+    init
+    sleep 20
+    ;;
+  tree)
+    init
+    sleep 20 &
+    echo $! > grandchild.pid
+    echo $$ > self.pid
+    wait
+    ;;
+  linger)
+    # The background process inherits stdout and stderr and outlives a clean exit.
+    sleep 20 &
+    echo $! > grandchild.pid
+    complete
+    ;;
+  *)
+    complete
+    ;;
+esac

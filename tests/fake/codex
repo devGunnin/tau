@@ -1,0 +1,56 @@
+#!/bin/sh
+# Fake Codex CLI for tests. It records its arguments and stdin in the working directory;
+# the first word of the last stdin line (the prompt) picks the behaviour.
+# A file named `login` in the working directory changes what `login status` does: `api`
+# reports an API-key login and `failing` exits 1 after a valid report.
+if [ "$1 $2" = "login status" ]; then
+  login=$(cat login 2>/dev/null)
+  if [ "$login" = api ]; then
+    echo "Logged in using an API key - sk-fake***" >&2
+  else
+    echo "Logged in using ChatGPT" >&2
+  fi
+  [ "$login" = failing ] && exit 1
+  exit 0
+fi
+printf '%s\n' "$@" > args.txt
+thread=22222222-2222-4222-8222-222222222222
+before_last=
+last=
+for arg in "$@"; do
+  before_last=$last
+  last=$arg
+done
+[ "$2" = resume ] && thread=$before_last
+stdin=$(cat)
+printf '%s' "$stdin" > prompt.txt
+prompt=$(printf '%s\n' "$stdin" | tail -n 1)
+mode=${prompt%% *}
+
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
+echo '{"type":"turn.started"}'
+
+case $mode in
+  fail)
+    echo '{"type":"error","message":"stream error, retrying"}'
+    echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
+    exit 1
+    ;;
+  hang)
+    echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"working on it"}}'
+    sleep 20 &
+    wait
+    ;;
+  *)
+    echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Running it.","phase":"commentary"}}'
+    echo '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/sh -lc '"'"'echo hi'"'"'","aggregated_output":"","exit_code":null,"status":"in_progress"}}'
+    echo '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/sh -lc '"'"'echo hi'"'"'","aggregated_output":"hi\n","exit_code":0,"status":"completed"}}'
+    printf '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"reply: %s","phase":"final_answer"}}\n' "$prompt"
+    # Like the real CLI, a resumed thread reports its lifetime usage, not this turn's.
+    if [ "$2" = resume ]; then
+      echo '{"type":"turn.completed","usage":{"input_tokens":45105,"cached_input_tokens":37760,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0}}'
+    else
+      echo '{"type":"turn.completed","usage":{"input_tokens":30025,"cached_input_tokens":26368,"cache_write_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}'
+    fi
+    ;;
+esac

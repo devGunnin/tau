@@ -1,0 +1,512 @@
+//! One run: the CLI process, the threads that watch it, and the event stream.
+
+use std::env;
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::panic;
+use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::claude::{self, Claude};
+use crate::codex;
+use crate::event::{Done, Event, Status, Tokens};
+use crate::login::{self, Denied};
+use crate::process;
+use crate::spec::{Engine, Error, RunSpec};
+
+/// How long a stopped CLI gets to exit on SIGTERM before the group is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long to wait for the output pipes to close once the CLI has exited.
+const DRAIN: Duration = Duration::from_secs(2);
+/// How much stderr and unparsed stdout is kept to explain a failure.
+const DIAGNOSTICS_BYTES: usize = 4096;
+
+/// How the engine itself says the run ended: the final text, or an error.
+pub(crate) type Verdict = Result<String, String>;
+
+/// Turns one engine's JSON output lines into Pneuma events.
+pub(crate) trait Parser: Send {
+    fn feed(&mut self, line: &Value) -> Vec<Event>;
+    fn verdict(&self) -> Option<&Verdict>;
+    /// Usage the engine did not print because the run was cut short, where it is on record.
+    fn late_usage(&self, _session: Option<&str>) -> Result<Option<Tokens>, String> {
+        Ok(None)
+    }
+}
+
+enum Msg {
+    Stdout(String),
+    Diagnostic(String),
+    StreamClosed,
+    Exited,
+    /// The exit could not be watched, so the process group may no longer be ours.
+    WatchFailed(String),
+    Cancel,
+}
+
+/// A started run. Iterate it for events; the last one is always [`Event::Done`].
+pub struct Run {
+    events: Receiver<Event>,
+    control: Sender<Msg>,
+    driver: JoinHandle<()>,
+    done: Option<Done>,
+}
+
+/// Stops a run from any thread.
+#[derive(Clone)]
+pub struct Canceller(Sender<Msg>);
+
+impl Canceller {
+    /// Stops the run's whole process tree; the run then ends `cancelled`.
+    pub fn cancel(&self) {
+        // A send only fails once the run has ended, when there is nothing left to cancel.
+        let _ = self.0.send(Msg::Cancel);
+    }
+}
+
+impl Run {
+    pub fn canceller(&self) -> Canceller {
+        Canceller(self.control.clone())
+    }
+
+    pub fn cancel(&self) {
+        self.canceller().cancel();
+    }
+
+    /// Blocks until the run ends and returns its result, also after the events were read.
+    pub fn wait(mut self) -> Done {
+        while self.next().is_some() {}
+        if let Some(done) = self.done.take() {
+            return done;
+        }
+        // Every run ends with Done unless its driver thread panicked: surface that panic.
+        match self.driver.join() {
+            Err(panic) => panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the run ended without a Done event"),
+        }
+    }
+}
+
+impl Iterator for Run {
+    type Item = Event;
+
+    fn next(&mut self) -> Option<Event> {
+        let event = self.events.recv().ok()?;
+        if let Event::Done(done) = &event {
+            self.done = Some(done.clone());
+        }
+        Some(event)
+    }
+}
+
+/// Returns at once; the run checks the CLI's login, then starts it. A CLI that is refused
+/// or cannot be started ends the run `failed`. Dropping the `Run` does not stop the CLI.
+pub fn start(mut spec: RunSpec) -> Result<Run, Error> {
+    spec.validate()?;
+    if let Some(cwd) = spec.cwd.as_mut().filter(|cwd| cwd.is_relative()) {
+        let base = env::current_dir().map_err(|err| {
+            Error::Invalid(format!("could not resolve cwd {}: {err}", cwd.display()))
+        })?;
+        *cwd = base.join(cwd.as_path());
+        assert!(cwd.is_absolute(), "resolved working directory must be absolute");
+    }
+    if process::children_are_auto_reaped() {
+        let reason = "this process ignores SIGCHLD, so a CLI's process group could not be held";
+        return Err(Error::Refused(reason.into()));
+    }
+    let (control, inbox) = mpsc::channel();
+    let (event_tx, events) = mpsc::channel();
+    let watchers = control.clone();
+    let driver = thread::spawn(move || launch(spec, watchers, inbox, event_tx));
+    Ok(Run { events, control, driver, done: None })
+}
+
+/// One whole run on its own thread. Whatever happens, the last event is `Done`.
+fn launch(spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sender<Event>) {
+    let started = Instant::now();
+    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
+    let not_started = |err: io::Error| format!("could not start {}: {err}", program.display());
+    let deadline = spec.time_limit.and_then(|limit| started.checked_add(limit));
+    let stopped = || {
+        // Nothing but a cancel can be in the inbox before the CLI and its watchers exist.
+        if matches!(inbox.try_recv(), Ok(Msg::Cancel)) {
+            return Some(Status::Cancelled);
+        }
+        deadline.filter(|&at| Instant::now() >= at).map(|_| Status::TimedOut)
+    };
+    let checked = login::require_subscription(spec.engine, &program, spec.cwd.as_deref(), &stopped);
+    let (status, error) = match checked {
+        Ok(()) => match start_cli(&spec, &program, &control) {
+            Ok(cli) => return Driver::new(cli, &spec, started, inbox, events).run(),
+            Err(err) => (Status::Failed, Some(not_started(err))),
+        },
+        Err(Denied::Refused(reason)) => (Status::Failed, Some(format!("refused to run: {reason}"))),
+        Err(Denied::NotStarted(err)) => (Status::Failed, Some(not_started(err))),
+        Err(Denied::Stopped(status)) => (status, time_limit_error(status, spec.time_limit)),
+    };
+    let done = Done {
+        status,
+        final_text: String::new(),
+        tokens: Tokens::default(),
+        cost_usd: None,
+        seconds: started.elapsed().as_secs_f64(),
+        session: None,
+        error,
+        warning: None,
+    };
+    // A caller that dropped the Run has detached and wants no result.
+    let _ = events.send(Event::Done(done));
+}
+
+/// What `error` says of a run that Pneuma stopped: only a time limit needs explaining.
+fn time_limit_error(stopped: Status, limit: Option<Duration>) -> Option<String> {
+    if stopped != Status::TimedOut {
+        return None;
+    }
+    let limit = limit.expect("only a time limit times a run out");
+    Some(format!("time limit of {}s reached", limit.as_secs_f64()))
+}
+
+/// A started CLI with its output parser and the threads that watch it.
+struct Cli {
+    child: Child,
+    parser: Box<dyn Parser>,
+    warning: Option<String>,
+    run_over: PipeWriter,
+}
+
+fn start_cli(spec: &RunSpec, program: &Path, control: &Sender<Msg>) -> io::Result<Cli> {
+    let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
+        Engine::ClaudeCode => {
+            (claude::args(spec), spec.prompt.clone(), Box::new(Claude::default()), None)
+        }
+        Engine::Codex => {
+            let (parser, warning) = codex::parser(spec);
+            (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
+        }
+    };
+    let mut child = process::spawn(program.as_os_str(), &args, spec.cwd.as_deref())?;
+    match watch(&mut child, stdin_text, control) {
+        Ok(run_over) => Ok(Cli { child, parser, warning, run_over }),
+        Err(err) => {
+            // Nothing watches this CLI yet: stop it rather than leave it running unseen.
+            child.kill().and_then(|()| child.wait())?;
+            Err(err)
+        }
+    }
+}
+
+/// Runs to the end and returns the result, for callers that need no live events.
+pub fn run(spec: RunSpec) -> Result<Done, Error> {
+    Ok(start(spec)?.wait())
+}
+
+/// Spawns the threads that feed the prompt in and report output and exit to the driver.
+/// Returns the pipe whose closing tells the output readers that the run is over.
+fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) -> io::Result<PipeWriter> {
+    let (run_over, hold) = io::pipe()?;
+    let stderr_run_over = run_over.try_clone()?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let pid = child.id();
+
+    let tx = control.clone();
+    thread::spawn(move || {
+        if let Err(err) = stdin.write_all(stdin_text.as_bytes()) {
+            report(&tx, Msg::Diagnostic(format!("pneuma: could not send the prompt: {err}")));
+        }
+    });
+    let tx = control.clone();
+    thread::spawn(move || pump(stdout, &run_over, &tx, Msg::Stdout));
+    let tx = control.clone();
+    thread::spawn(move || pump(stderr, &stderr_run_over, &tx, Msg::Diagnostic));
+    let tx = control.clone();
+    thread::spawn(move || match process::wait_for_exit(pid) {
+        Ok(()) => report(&tx, Msg::Exited),
+        Err(err) => report(&tx, Msg::WatchFailed(format!("pneuma: lost the process: {err}"))),
+    });
+    Ok(hold)
+}
+
+fn report(tx: &Sender<Msg>, msg: Msg) {
+    // The driver stops listening once the run has ended; late output is dropped by design.
+    let _ = tx.send(msg);
+}
+
+/// Forwards a stream line by line until it closes or the run is over, whichever is first:
+/// a process the agent left running may keep the stream open long after the run.
+fn pump(
+    mut stream: impl Read + AsRawFd,
+    run_over: &PipeReader,
+    tx: &Sender<Msg>,
+    wrap: fn(String) -> Msg,
+) {
+    let line_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_string();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match process::wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: poll failed: {err}"))),
+        }
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: read failed: {err}"))),
+        };
+        // Only the new bytes can hold a line end: what was pending had none.
+        let mut searched = pending.len();
+        pending.extend_from_slice(&chunk[..read]);
+        while let Some(offset) = pending[searched..].iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=searched + offset).collect();
+            report(tx, wrap(line_of(&line)));
+            searched = 0;
+        }
+    }
+    if !pending.is_empty() {
+        report(tx, wrap(line_of(&pending)));
+    }
+    report(tx, Msg::StreamClosed);
+}
+
+struct Driver {
+    child: Child,
+    /// The CLI leads its own process group, so its pid is the group id.
+    pgid: u32,
+    /// Set when the group id can no longer be trusted to be the CLI's: never signal then.
+    group_lost: bool,
+    parser: Box<dyn Parser>,
+    inbox: Receiver<Msg>,
+    events: Sender<Event>,
+    engine: Engine,
+    started: Instant,
+    time_limit: Option<Duration>,
+    open_streams: u8,
+    session: Option<String>,
+    last_text: String,
+    tokens: Tokens,
+    cost_usd: Option<f64>,
+    diagnostics: String,
+    warning: Option<String>,
+    /// Closes when the driver ends, which releases the output readers.
+    _run_over: PipeWriter,
+}
+
+impl Driver {
+    fn new(
+        cli: Cli,
+        spec: &RunSpec,
+        started: Instant,
+        inbox: Receiver<Msg>,
+        events: Sender<Event>,
+    ) -> Driver {
+        Driver {
+            pgid: cli.child.id(),
+            group_lost: false,
+            child: cli.child,
+            parser: cli.parser,
+            inbox,
+            events,
+            engine: spec.engine,
+            started,
+            time_limit: spec.time_limit,
+            open_streams: 2,
+            session: None,
+            last_text: String::new(),
+            tokens: Tokens::default(),
+            cost_usd: None,
+            diagnostics: String::new(),
+            warning: cli.warning,
+            _run_over: cli.run_over,
+        }
+    }
+
+    fn run(mut self) {
+        let stopped = self.pump_until_exit();
+        if stopped.is_some() {
+            // The leader is gone but not reaped, so the group id is still ours: sweep
+            // whatever it left behind. A run that ended by itself is never swept.
+            self.signal(libc::SIGKILL);
+        }
+        let exit = self.child.wait();
+        self.drain_output();
+        match self.parser.late_usage(self.session.as_deref()) {
+            Ok(Some(tokens)) => self.publish(Event::Usage { tokens, cost_usd: None }),
+            Ok(None) => {}
+            Err(problem) => self.warning = Some(problem),
+        }
+        let done = self.finish(stopped, exit);
+        self.emit(Event::Done(done));
+    }
+
+    /// Handles output until the CLI exits. Returns why Pneuma stopped it, if it did.
+    fn pump_until_exit(&mut self) -> Option<Status> {
+        let mut stopped = None;
+        // When to act without being told to: the time limit, then the end of the grace.
+        // A limit too far off to represent is no limit at all.
+        let mut wake = self.time_limit.and_then(|limit| self.started.checked_add(limit));
+        loop {
+            // The clock is checked before the queue: steady output must not put off a limit.
+            let msg = match wake {
+                Some(at) if Instant::now() >= at => Err(RecvTimeoutError::Timeout),
+                Some(at) => self.inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match msg {
+                Ok(Msg::Exited) => return stopped,
+                Ok(Msg::WatchFailed(problem)) => {
+                    self.group_lost = true;
+                    self.note(&problem);
+                    return stopped;
+                }
+                Ok(Msg::Cancel) if stopped.is_none() => {
+                    stopped = Some(Status::Cancelled);
+                    wake = Some(self.terminate());
+                }
+                Err(RecvTimeoutError::Timeout) if stopped.is_none() => {
+                    stopped = Some(Status::TimedOut);
+                    wake = Some(self.terminate());
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.signal(libc::SIGKILL);
+                    wake = None;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    unreachable!("the exit watcher reports before it hangs up")
+                }
+                Ok(other) => self.absorb(other),
+            }
+        }
+    }
+
+    /// Asks the process tree to stop and returns when to kill it if it has not.
+    fn terminate(&mut self) -> Instant {
+        self.signal(libc::SIGTERM);
+        Instant::now() + STOP_GRACE
+    }
+
+    fn signal(&mut self, signal: libc::c_int) {
+        if self.group_lost {
+            return self.note("pneuma: the process group was not signalled: it may not be ours");
+        }
+        if let Err(err) = process::signal_group(self.pgid, signal) {
+            self.note(&format!("pneuma: could not signal the process group: {err}"));
+        }
+    }
+
+    /// Takes what is still in the pipes. A process the agent left running may hold them
+    /// open for good, so this gives up after `DRAIN` instead of waiting for it.
+    fn drain_output(&mut self) {
+        let until = Instant::now() + DRAIN;
+        while self.open_streams > 0 {
+            match self.inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(msg) => self.absorb(msg),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn absorb(&mut self, msg: Msg) {
+        match msg {
+            Msg::Stdout(line) => self.stdout_line(&line),
+            Msg::Diagnostic(line) => self.note(&line),
+            Msg::StreamClosed => {
+                assert!(self.open_streams > 0, "more streams closed than were opened");
+                self.open_streams -= 1;
+            }
+            // A repeated cancel, or one that lost the race with the exit: nothing to do.
+            Msg::Cancel | Msg::Exited | Msg::WatchFailed(_) => {}
+        }
+    }
+
+    fn stdout_line(&mut self, line: &str) {
+        let value = match serde_json::from_str::<Value>(line) {
+            Ok(value) if value.is_object() => value,
+            _ => return self.note(line),
+        };
+        for event in self.parser.feed(&value) {
+            self.publish(event);
+        }
+    }
+
+    /// Records what the result will need from an event, then hands it to the caller.
+    fn publish(&mut self, event: Event) {
+        match &event {
+            Event::Session { id } => self.session = Some(id.clone()),
+            Event::Text { text } => self.last_text.clone_from(text),
+            Event::Usage { tokens, cost_usd } => {
+                self.tokens = *tokens;
+                self.cost_usd = *cost_usd;
+            }
+            Event::Tool { .. } | Event::Done(_) => {}
+        }
+        self.emit(event);
+    }
+
+    /// Keeps the tail of what the CLI said outside its JSON stream.
+    fn note(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        self.diagnostics.push_str(line);
+        self.diagnostics.push('\n');
+        let excess = self.diagnostics.len().saturating_sub(DIAGNOSTICS_BYTES);
+        let cut = (excess..=self.diagnostics.len())
+            .find(|&at| self.diagnostics.is_char_boundary(at))
+            .expect("a string's length is a char boundary");
+        self.diagnostics.drain(..cut);
+        assert!(self.diagnostics.len() <= DIAGNOSTICS_BYTES, "the diagnostics tail is bounded");
+    }
+
+    fn emit(&self, event: Event) {
+        // A caller that dropped the Run has detached: the CLI still runs to its end.
+        let _ = self.events.send(event);
+    }
+
+    fn finish(&self, stopped: Option<Status>, exit: io::Result<ExitStatus>) -> Done {
+        let verdict = self.parser.verdict();
+        let (status, error) = match (stopped, &exit, verdict) {
+            (Some(status), ..) => (status, time_limit_error(status, self.time_limit)),
+            (None, Ok(exit), Some(Ok(_))) if exit.success() => (Status::Ok, None),
+            (None, ..) => (Status::Failed, Some(self.failure(&exit, verdict))),
+        };
+        let final_text = match verdict {
+            Some(Ok(text)) if !text.is_empty() => text.clone(),
+            _ => self.last_text.clone(),
+        };
+        Done {
+            status,
+            final_text,
+            tokens: self.tokens,
+            cost_usd: self.cost_usd,
+            seconds: self.started.elapsed().as_secs_f64(),
+            session: self.session.clone(),
+            error,
+            warning: self.warning.clone(),
+        }
+    }
+
+    fn failure(&self, exit: &io::Result<ExitStatus>, verdict: Option<&Verdict>) -> String {
+        if let Some(Err(message)) = verdict {
+            return message.clone();
+        }
+        let engine = self.engine.program();
+        let what = match (exit, verdict) {
+            (Err(err), _) => format!("could not wait for {engine}: {err}"),
+            (Ok(exit), None) => format!("{engine} ended without a result ({exit})"),
+            (Ok(exit), Some(_)) => format!("{engine} reported success but ended with {exit}"),
+        };
+        match self.diagnostics.trim() {
+            "" => what,
+            tail => format!("{what}: {tail}"),
+        }
+    }
+}

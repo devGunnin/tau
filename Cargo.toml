@@ -1,0 +1,13 @@
+[package]
+name = "pneuma"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Thin runner for the Claude Code and Codex CLIs: run, stream, resume, cancel."
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
