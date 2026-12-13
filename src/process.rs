@@ -9,6 +9,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::Lineage;
+
 /// Withheld from the CLIs: each would move a run off the subscription login.
 const NON_SUBSCRIPTION_VARS: [&str; 7] = [
     "ANTHROPIC_API_KEY",
@@ -29,12 +31,50 @@ pub(crate) fn command(program: &OsStr, cwd: Option<&Path>) -> Command {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // The launching thread lives until waitid. Only async-signal-safe calls after fork.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     command
 }
 
 /// Starts the CLI as the leader of a new process group, with all three streams piped.
-pub(crate) fn spawn(program: &OsStr, args: &[String], cwd: Option<&Path>) -> io::Result<Child> {
-    command(program, cwd)
+pub(crate) fn spawn(
+    program: &OsStr,
+    args: &[String],
+    cwd: Option<&Path>,
+    lineage: Option<&Lineage>,
+) -> io::Result<Child> {
+    let mut command = command(program, cwd);
+    if let Some(run) = lineage {
+        command
+            .env_remove("PNEUMA_NAME")
+            .env_remove("PNEUMA_PARENT")
+            .env_remove("PNEUMA_MAX_DEPTH");
+        command
+            .env("PNEUMA_BUS", &run.bus)
+            .env("PNEUMA_RUN", &run.id)
+            .env("PNEUMA_DEPTH", run.depth.to_string());
+        if let Some(parent) = &run.parent {
+            command.env("PNEUMA_PARENT", parent);
+        }
+        if let Some(limit) = run.max_depth {
+            command.env("PNEUMA_MAX_DEPTH", limit.to_string());
+        }
+    }
+    command
         .args(args)
         .process_group(0)
         .stdin(Stdio::piped())

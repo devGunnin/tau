@@ -26,6 +26,10 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
         "--skip-git-repo-check",
         "-c",
         "model_provider=\"openai\"",
+        "-c",
+        "features.multi_agent=false",
+        "-c",
+        "features.multi_agent_v2=false",
     ];
     args.extend(fixed.map(String::from));
     if let Some(model) = &spec.model {
@@ -234,7 +238,19 @@ mod tests {
         let mut spec = RunSpec::new(Engine::Codex, "do it");
         let bypass = "--dangerously-bypass-approvals-and-sandbox";
         let provider = "model_provider=\"openai\"";
-        let fresh = ["exec", "--json", bypass, "--skip-git-repo-check", "-c", provider, "-"];
+        let fresh = [
+            "exec",
+            "--json",
+            bypass,
+            "--skip-git-repo-check",
+            "-c",
+            provider,
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.multi_agent_v2=false",
+            "-",
+        ];
         assert_eq!(args(&spec), fresh);
         assert_eq!(stdin_text(&spec), format!("{PREAMBLE}\n\ndo it"));
 
@@ -244,7 +260,7 @@ mod tests {
         let resumed = args(&spec);
         assert_eq!(resumed[..2], ["exec", "resume"]);
         assert_eq!(
-            resumed[7..],
+            resumed[11..],
             ["-m", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "thread-9", "-"]
         );
         assert_eq!(stdin_text(&spec), "do it");

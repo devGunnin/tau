@@ -70,3 +70,13 @@ pub fn wait_until(mut condition: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+pub fn isolated_cli(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("PNEUMA_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}

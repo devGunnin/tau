@@ -1,0 +1,132 @@
+use std::env;
+use std::io::BufReader;
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+use ureq::{Agent, Body};
+
+#[derive(Clone)]
+pub struct Client {
+    agent: Agent,
+    url: String,
+    token: String,
+}
+
+impl Client {
+    pub fn new(address: &str) -> Result<Self, String> {
+        let (url, token) = address
+            .split_once("/#")
+            .filter(|(url, token)| url.starts_with("http://") && !token.is_empty())
+            .ok_or("expected PNEUMA_BUS from pneuma serve")?;
+        let config = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        Ok(Self { agent: config.into(), url: url.into(), token: token.into() })
+    }
+
+    pub fn request(&self, route: &str, data: Value) -> Result<Body, String> {
+        let url = format!("{}/{route}", self.url);
+        let auth = format!("Bearer {}", self.token);
+        let response = if data.is_null() {
+            self.agent.get(url).header("Authorization", auth).call()
+        } else {
+            self.agent
+                .post(url)
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .send(data.to_string())
+        }
+        .map_err(|e| format!("bus {route}: {e}"))?;
+        let status = response.status();
+        let mut body = response.into_body();
+        if !status.is_success() {
+            let error = body.read_to_string().map_err(|e| e.to_string())?;
+            return Err(format!("bus {route}: {status} {error}"));
+        }
+        Ok(body)
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        self.request("cancel", json!({"id":id}))?;
+        Ok(())
+    }
+}
+
+pub fn command(args: &[String]) -> Result<ExitCode, String> {
+    let address = env::var("PNEUMA_BUS").map_err(|_| "PNEUMA_BUS is not set")?;
+    let client = Client::new(&address)?;
+    let current = || env::var("PNEUMA_RUN").map_err(|_| "PNEUMA_RUN is not set");
+    let (cmd, rest) = (args[0].as_str(), &args[1..]);
+    let data = match cmd {
+        "peers" if rest.is_empty() => Value::Null,
+        "cancel" if rest.len() == 1 => {
+            client.cancel(&rest[0])?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "send" if rest.len() == 2 => {
+            let to = if rest[0] == "parent" {
+                env::var("PNEUMA_PARENT").map_err(|_| "no parent run")?
+            } else {
+                rest[0].clone()
+            };
+            client.request(cmd, json!({"from":current()?,"to":to,"text":rest[1]}))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "inbox" => {
+            let timeout = match rest {
+                [] => Some(0.),
+                [flag] if flag == "--hook" => Some(0.),
+                [flag] if flag == "--wait" => None,
+                [flag, seconds] if flag == "--wait" => Some(seconds_value(seconds)?),
+                _ => return Err("expected inbox [--wait [SECS]]".into()),
+            };
+            json!({"id":current()?,"timeout":timeout})
+        }
+        "wait" => wait_args(rest)?,
+        _ => return Err(format!("invalid {cmd} arguments")),
+    };
+    let body = client.request(cmd, data)?;
+    let items: Vec<Value> =
+        serde_json::from_reader(BufReader::new(body.into_reader())).map_err(|e| e.to_string())?;
+    if rest == ["--hook"] && cmd == "inbox" {
+        if !items.is_empty() {
+            let text = json!(items).to_string();
+            println!(
+                "{}",
+                json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":text}})
+            );
+        }
+    } else {
+        for item in items {
+            println!("{item}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn seconds_value(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.)
+        .ok_or_else(|| format!("expected non-negative seconds, got {value:?}"))
+}
+
+fn wait_args(rest: &[String]) -> Result<Value, String> {
+    let mut ids = vec![];
+    let mut timeout = None;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--timeout" {
+            timeout = Some(seconds_value(args.next().ok_or("--timeout needs seconds")?)?);
+        } else {
+            ids.push(arg);
+        }
+    }
+    if ids.is_empty() {
+        return Err("wait needs at least one id".into());
+    }
+    Ok(json!({"ids":ids,"timeout":timeout}))
+}

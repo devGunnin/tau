@@ -190,7 +190,8 @@ fn start_cli(spec: &RunSpec, program: &Path, control: &Sender<Msg>) -> io::Resul
             (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
         }
     };
-    let mut child = process::spawn(program.as_os_str(), &args, spec.cwd.as_deref())?;
+    let mut child =
+        process::spawn(program.as_os_str(), &args, spec.cwd.as_deref(), spec.lineage.as_ref())?;
     match watch(&mut child, stdin_text, control) {
         Ok(run_over) => Ok(Cli { child, parser, warning, run_over }),
         Err(err) => {

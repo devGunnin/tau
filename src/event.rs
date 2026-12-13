@@ -42,6 +42,7 @@ pub enum Status {
     Failed,
     TimedOut,
     Cancelled,
+    Blocked,
 }
 
 /// The last event of every run.
