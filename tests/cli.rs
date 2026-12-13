@@ -83,7 +83,8 @@ fn codex_cost_is_null_and_a_resumed_session_reports_only_its_own_tokens() {
     let output = pneuma(test, &args).env("CODEX_HOME", &unknown_home).output().unwrap();
     let result = done(&output);
     assert_eq!(result.tokens.output, 50);
-    assert!(result.warning.unwrap().contains("token counts include the session's earlier runs"));
+    assert!(result.warning.unwrap().ends_with("token counts include the session's earlier runs"));
+    assert!(!events(&output).iter().any(|event| matches!(event, Event::Usage { .. })));
 }
 
 #[test]

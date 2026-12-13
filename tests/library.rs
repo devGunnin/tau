@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,45 @@ fn a_prompt_larger_than_a_pipe_buffer_arrives_whole() {
     let done = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-big", &prompt)).unwrap();
     assert_eq!(done.status, Status::Ok);
     assert_eq!(done.final_text, prompt.len().to_string());
+}
+
+#[test]
+fn a_finished_run_releases_stdin_held_by_a_background_process() {
+    let prompt = "x".repeat(300_000);
+    let mut spec = fake_spec(Engine::ClaudeCode, "claude-linger-stdin", &prompt);
+    let dir = spec.cwd.as_ref().unwrap().clone();
+    let program = dir.join("claude");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+  echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+  exit 0
+fi
+exec 3<&0
+(
+  for attempt in $(seq 250); do
+    if [ -f read-prompt ]; then
+      wc -c <&3 > bytes.tmp && mv bytes.tmp bytes
+      exit
+    fi
+    sleep 0.02
+  done
+) </dev/null >/dev/null 2>&1 &
+echo '{"type":"result","subtype":"success","is_error":false,"result":"finished"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    spec.program = Some(program);
+
+    let done = pneuma::run(spec).unwrap();
+    assert_eq!((done.status, done.final_text.as_str()), (Status::Ok, "finished"));
+    fs::write(dir.join("read-prompt"), "").unwrap();
+    let bytes = dir.join("bytes");
+    wait_until(|| bytes.exists());
+    let bytes = fs::read_to_string(bytes).unwrap().trim().parse::<usize>().unwrap();
+    assert!(bytes < prompt.len(), "the writer kept sending the prompt after Done: {bytes}");
 }
 
 #[test]

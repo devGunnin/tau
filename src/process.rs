@@ -176,18 +176,41 @@ fn poll_within(
     }
 }
 
-/// Blocks until `stream` has data or has closed (`true`), or `run_over` has hung up
-/// because the run ended (`false`); the end of the run wins when both hold.
-pub(crate) fn wait_readable(stream: RawFd, run_over: RawFd) -> io::Result<bool> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    assert!(fd >= 0, "open descriptor only");
+    // SAFETY: both fcntl commands take an open descriptor and integer arguments only.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Waits until `stream` is ready or closed (`true`), or the run is over (`false`).
+/// When both are ready, the end of the run wins.
+pub(crate) fn wait_ready(
+    stream: RawFd,
+    run_over: RawFd,
+    interest: libc::c_short,
+) -> io::Result<bool> {
     assert!(stream >= 0 && run_over >= 0 && stream != run_over, "two distinct open descriptors");
-    let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let mut fds = [watch(stream), watch(run_over)];
+    assert!(matches!(interest, libc::POLLIN | libc::POLLOUT), "watch for one kind of readiness");
+    let mut fds = [
+        libc::pollfd { fd: stream, events: interest, revents: 0 },
+        libc::pollfd { fd: run_over, events: libc::POLLIN, revents: 0 },
+    ];
     loop {
         // SAFETY: `fds` is a live array of exactly the two entries the call is told about.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
         if rc > 0 {
+            assert!(rc <= 2, "poll can report at most one event per descriptor");
+            if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
             return Ok(fds[1].revents == 0);
         }
+        assert_eq!(rc, -1, "an indefinite poll cannot time out");
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
@@ -231,13 +254,13 @@ mod tests {
         let (stream, mut feed) = io::pipe().unwrap();
         let (run_over, run) = io::pipe().unwrap();
         feed.write_all(b"x").unwrap();
-        assert!(wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()).unwrap());
+        assert!(wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
         drop(run);
-        assert!(!wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()).unwrap());
+        assert!(!wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
 
         let (closed, feed) = io::pipe().unwrap();
         let (run_over, _run) = io::pipe().unwrap();
         drop(feed);
-        assert!(wait_readable(closed.as_raw_fd(), run_over.as_raw_fd()).unwrap());
+        assert!(wait_ready(closed.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
     }
 }

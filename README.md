@@ -73,7 +73,9 @@ A detached root without a bus starts in its own session and prints its output lo
 A root starts an in-process server for its tree. Engines inherit `PNEUMA_BUS`,
 `PNEUMA_RUN`, `PNEUMA_DEPTH` (root 0) and, for helpers, `PNEUMA_PARENT`. Set
 `PNEUMA_NAME` to name the next run or `PNEUMA_MAX_DEPTH` to opt into a depth limit.
-A name can be reused after its engine finishes. Unread messages carry over, and `peers` and `wait` use the latest run with that name.
+A name can be reused after its engine finishes. Unread messages carry over. `peers` and
+`wait` use the latest run with that name when the request starts. Reuse during a wait
+leaves that wait attached to the original run.
 
 To share a bus across shells or inspect detached roots, start `pneuma serve [--state FILE]`
 and export its printed URL as `PNEUMA_BUS` in the clients. The default address is
@@ -137,8 +139,10 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
   a stopped run, they are the sum of the messages seen, which undercounts output a little.
 - Codex prints a session's lifetime usage, and only when a turn completes. Pneuma reads the
   session's record under `$CODEX_HOME/sessions` (default `~/.codex`) to subtract earlier
-  runs and to count a run that was stopped. When that record is missing, `warning` says
-  which numbers are affected.
+  runs and recover counts when the CLI omits usage or stops early. If the record is
+  missing or incomplete, `warning` says which numbers are affected. Without a resume
+  baseline, session totals appear only in `done` with the R7 warning. They are omitted
+  from `usage` so a client that loses `done` cannot mistake them for this run's tokens.
 
 ### Stopping
 
@@ -170,7 +174,8 @@ Permissions and the sandbox are bypassed. Pneuma does not sandbox: choose `--cwd
 user and the machine with that in mind.
 
 Native subagents are disabled so both engines use the same explicit helper choices.
-A new session gets a four-line preamble about working unattended, helpers and messages.
+A new session gets a short instruction to work unattended and report back. On a bus,
+it also gets a list of optional helper and messaging commands.
 `--extra-system` follows it in the system prompt for Claude Code or before the task for
 Codex. A resumed session skips the preamble.
 
@@ -208,8 +213,8 @@ for event in run {
 | `Run` | An iterator of `Event`, ending with `Event::Done`. `canceller()`, `cancel()`, `wait() -> Done` (also after the events were read). Dropping it does not stop the CLI. |
 | `Event` | `Session`, `Text`, `Tool`, `Usage`, `Done`: the JSON lines above, via serde. |
 | `Done` | `status`, `final_text`, `tokens`, `cost_usd`, `seconds`, `session`, `error`, `warning`. |
-| `Error` | `Invalid` (the spec cannot be run) or `Refused` (the host process ignores SIGCHLD). Nothing was started. |
-| `PREAMBLE` | The four-line prompt added to a new session. |
+| `Error` | `Invalid` (the spec cannot be run) or `Refused` (the host process ignores SIGCHLD or the driver thread could not start). Nothing was started. |
+| `PREAMBLE` | The instruction added to a new session. Bus help follows only with `lineage` set. |
 
 ## Limits
 
