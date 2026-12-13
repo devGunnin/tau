@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// The only text Pneuma itself adds to a prompt, and only when a session starts.
-pub const PREAMBLE: &str = "Work unattended and finish with a short report.\n\
-Choose helpers with pneuma models and pneuma run [--detach] --engine E --model M --effort L 'task'.\n\
-Queue follow-ups with --detach --after ID,ID. Use pneuma peers, wait ID, cancel ID.\n\
-Use pneuma send ID|parent 'text' and check pneuma inbox [--wait] between steps.";
+/// The instruction added to a new session, before any bus help or caller text.
+pub const PREAMBLE: &str = "Work unattended and finish with a short report.";
+
+const BUS_HELP: &str = "Optional pneuma commands\n\
+models | run [--detach [--after ID,ID]] --engine E --model M --effort L 'task'\n\
+peers | wait ID | cancel ID | send ID|parent 'text' | inbox [--wait]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -115,13 +116,20 @@ impl RunSpec {
 
     /// Text sent beside the prompt: Pneuma's preamble on a new session, then the caller's.
     pub(crate) fn system_text(&self) -> Option<String> {
-        let preamble = self.resume.is_none().then_some(PREAMBLE);
-        let parts: Vec<&str> = preamble
-            .into_iter()
-            .chain(self.extra_system.as_deref())
-            .filter(|part| !part.trim().is_empty())
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
+        let extra = self.extra_system.as_deref().filter(|text| !text.trim().is_empty());
+        if self.resume.is_some() {
+            return extra.map(str::to_owned);
+        }
+        let mut text = PREAMBLE.to_owned();
+        if self.lineage.is_some() {
+            text.push('\n');
+            text.push_str(BUS_HELP);
+        }
+        if let Some(extra) = extra {
+            text.push_str("\n\n");
+            text.push_str(extra);
+        }
+        Some(text)
     }
 }
 
@@ -202,11 +210,18 @@ mod tests {
         assert_eq!(spec.system_text().as_deref(), Some(PREAMBLE));
         spec.extra_system = Some("Be terse.".into());
         assert_eq!(spec.system_text(), Some(format!("{PREAMBLE}\n\nBe terse.")));
+        spec.lineage = Some(Lineage {
+            bus: "http://localhost/#test".into(),
+            id: "run".into(),
+            parent: None,
+            depth: 0,
+            max_depth: None,
+        });
+        assert_eq!(spec.system_text(), Some(format!("{PREAMBLE}\n{BUS_HELP}\n\nBe terse.")));
+        assert!(PREAMBLE.len() + BUS_HELP.len() < 240);
         spec.resume = Some("abc".into());
         assert_eq!(spec.system_text().as_deref(), Some("Be terse."));
         spec.extra_system = None;
         assert_eq!(spec.system_text(), None);
-        // The shared contract allows ~150 tokens; a word is at most ~2 tokens of plain English.
-        assert!(PREAMBLE.split_whitespace().count() <= 70);
     }
 }

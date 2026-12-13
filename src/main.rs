@@ -125,8 +125,8 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         (Err(e), _) => return Err(e.to_string()),
     };
     let client = Client::new(&address)?;
-    let request = serde_json::to_value(&job).map_err(|e| format!("invalid run: {e}"))?;
-    let response = client.request("run", request)?;
+    let response = client.request("run", Some(&job))?;
+    drop(job.spec);
     if job.detach {
         println!("{}", job.id);
         return Ok(ExitCode::SUCCESS);

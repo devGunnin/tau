@@ -8,7 +8,7 @@ use crate::event::{Event, Tokens};
 use crate::run::{Parser, Verdict};
 use crate::spec::RunSpec;
 
-const SUMMARY_CHARS: usize = 200;
+pub(crate) const SUMMARY_CHARS: usize = 200;
 
 /// Arguments for a headless run; the prompt itself goes to stdin.
 pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
@@ -41,7 +41,6 @@ pub(crate) struct Claude {
     /// Usage per assistant message id: the fallback total until the `result` line arrives.
     by_message: HashMap<String, Tokens>,
     running: Tokens,
-    reported: Tokens,
     verdict: Option<Verdict>,
 }
 
@@ -79,16 +78,24 @@ impl Claude {
                 events.push(Event::Tool { name: name.into(), summary });
             }
         }
-        let Some(id) = message["id"].as_str() else {
+        let Some((id, usage)) = message["id"].as_str().zip(tokens_of(&message["usage"])) else {
             return;
         };
         // A message repeats its usage with every block: swap its old share for the new one.
-        let usage = tokens_of(&message["usage"]);
-        let previous = self.by_message.insert(id.into(), usage).unwrap_or_default();
-        self.running = self.running.saturating_sub(&previous).plus(&usage);
-        let total = self.running;
-        if total != self.reported {
-            self.reported = total;
+        let previous = match self.by_message.get_mut(id) {
+            Some(previous) if *previous == usage => return,
+            Some(previous) => std::mem::replace(previous, usage),
+            None => {
+                self.by_message.insert(id.into(), usage);
+                Tokens::default()
+            }
+        };
+        let remaining = self.running.saturating_sub(&previous);
+        debug_assert_eq!(remaining.plus(&previous), self.running);
+        let total = remaining.plus(&usage);
+        debug_assert_eq!(total.saturating_sub(&usage), remaining);
+        if total != self.running {
+            self.running = total;
             events.push(Event::Usage { tokens: total, cost_usd: None });
         }
     }
@@ -101,46 +108,46 @@ impl Claude {
         } else {
             Ok(text.into())
         });
-        let tokens = run_total(line);
+        let tokens = run_total(line).unwrap_or(self.running);
         let cost_usd = line["total_cost_usd"].as_f64();
         events.push(Event::Usage { tokens, cost_usd });
     }
 }
 
-fn tokens_of(usage: &Value) -> Tokens {
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    Tokens {
-        input: count("input_tokens"),
-        output: count("output_tokens"),
-        cache_read: count("cache_read_input_tokens"),
-        cache_write: count("cache_creation_input_tokens"),
+fn tokens_of(usage: &Value) -> Option<Tokens> {
+    let keys =
+        ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+    from_counts(keys.map(|key| usage[key].as_u64()))
+}
+
+fn from_counts(counts: [Option<u64>; 4]) -> Option<Tokens> {
+    if counts.iter().all(Option::is_none) {
+        return None;
     }
+    let [input, output, cache_read, cache_write] = counts.map(Option::unwrap_or_default);
+    Some(Tokens { input, output, cache_read, cache_write })
 }
 
 /// `modelUsage` covers every model the run used, subagents included; `usage` only the main loop.
-fn run_total(result: &Value) -> Tokens {
-    let models = result["modelUsage"].as_object().filter(|m| !m.is_empty());
-    let Some(models) = models else {
+fn run_total(result: &Value) -> Option<Tokens> {
+    let Some(models) = result["modelUsage"].as_object() else {
         return tokens_of(&result["usage"]);
     };
-    let sum = |key: &str| models.values().map(|m| m[key].as_u64().unwrap_or(0)).sum();
-    Tokens {
-        input: sum("inputTokens"),
-        output: sum("outputTokens"),
-        cache_read: sum("cacheReadInputTokens"),
-        cache_write: sum("cacheCreationInputTokens"),
-    }
+    let keys = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"];
+    let sums = keys.map(|key| {
+        models.values().filter_map(|model| model[key].as_u64()).reduce(u64::saturating_add)
+    });
+    from_counts(sums).or_else(|| tokens_of(&result["usage"]))
 }
 
 /// One line saying what a tool call does: its most telling argument, else all of them.
 fn summarize(input: &Value) -> String {
     const TELLING: [&str; 7] =
         ["command", "file_path", "pattern", "url", "query", "description", "prompt"];
-    let text = TELLING
-        .iter()
-        .find_map(|key| input[*key].as_str())
-        .map_or_else(|| input.to_string(), str::to_owned);
-    shorten(&text)
+    match TELLING.iter().find_map(|key| input[*key].as_str()) {
+        Some(text) => shorten(text),
+        None => shorten(&input.to_string()),
+    }
 }
 
 pub(crate) fn shorten(text: &str) -> String {
@@ -225,6 +232,29 @@ mod tests {
         let failed = json!({"type": "result", "subtype": "error_max_turns", "is_error": true});
         parser.feed(&failed);
         assert_eq!(parser.verdict(), Some(&Err("error_max_turns".to_string())));
+    }
+
+    #[test]
+    fn missing_token_counts_preserve_the_running_total() {
+        let mut parser = Claude::default();
+        let message = json!({"type": "assistant", "message": {
+            "id": "m1", "usage": {"input_tokens": 4, "output_tokens": 5},
+        }});
+        let tokens = usage(4, 5, 0, 0);
+        assert_eq!(parser.feed(&message), [Event::Usage { tokens, cost_usd: None }]);
+
+        let repeat = json!({"type": "assistant", "message": {"id": "m1", "usage": {}}});
+        assert!(parser.feed(&repeat).is_empty());
+
+        let result = json!({"type": "result", "subtype": "error_max_turns", "is_error": true});
+        assert_eq!(parser.feed(&result), [Event::Usage { tokens, cost_usd: None }]);
+        assert_eq!(parser.verdict(), Some(&Err("error_max_turns".to_string())));
+
+        let priced =
+            json!({"type":"result","modelUsage":{"main":{"costUSD":0.1}},"total_cost_usd":0.1});
+        assert_eq!(parser.feed(&priced), [Event::Usage { tokens, cost_usd: Some(0.1) }]);
+        let zero = json!({"type":"result","modelUsage":{"main":{"inputTokens":0}}});
+        assert_eq!(run_total(&zero), Some(Tokens::default()));
     }
 
     #[test]

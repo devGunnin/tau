@@ -5,7 +5,7 @@ use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::panic;
 use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::{Child, ChildStdin, ExitStatus};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -122,12 +122,14 @@ pub fn start(mut spec: RunSpec) -> Result<Run, Error> {
     let (control, inbox) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
     let watchers = control.clone();
-    let driver = thread::spawn(move || launch(spec, watchers, inbox, event_tx));
+    let driver = thread::Builder::new()
+        .spawn(move || launch(spec, watchers, inbox, event_tx))
+        .map_err(|err| Error::Refused(format!("could not start run driver: {err}")))?;
     Ok(Run { events, control, driver, done: None })
 }
 
 /// One whole run on its own thread. Whatever happens, the last event is `Done`.
-fn launch(spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sender<Event>) {
+fn launch(mut spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sender<Event>) {
     let started = Instant::now();
     let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
     let not_started = |err: io::Error| format!("could not start {}: {err}", program.display());
@@ -141,8 +143,8 @@ fn launch(spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sen
     };
     let checked = login::require_subscription(spec.engine, &program, spec.cwd.as_deref(), &stopped);
     let (status, error) = match checked {
-        Ok(()) => match start_cli(&spec, &program, &control) {
-            Ok(cli) => return Driver::new(cli, &spec, started, inbox, events).run(),
+        Ok(()) => match start_cli(&mut spec, &program, &control) {
+            Ok(cli) => return Driver::new(cli, spec, started, inbox, events).run(),
             Err(err) => (Status::Failed, Some(not_started(err))),
         },
         Err(Denied::Refused(reason)) => (Status::Failed, Some(format!("refused to run: {reason}"))),
@@ -180,11 +182,14 @@ struct Cli {
     run_over: PipeWriter,
 }
 
-fn start_cli(spec: &RunSpec, program: &Path, control: &Sender<Msg>) -> io::Result<Cli> {
+fn start_cli(spec: &mut RunSpec, program: &Path, control: &Sender<Msg>) -> io::Result<Cli> {
     let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
-        Engine::ClaudeCode => {
-            (claude::args(spec), spec.prompt.clone(), Box::new(Claude::default()), None)
-        }
+        Engine::ClaudeCode => (
+            claude::args(spec),
+            std::mem::take(&mut spec.prompt),
+            Box::new(Claude::default()),
+            None,
+        ),
         Engine::Codex => {
             let (parser, warning) = codex::parser(spec);
             (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
@@ -195,8 +200,12 @@ fn start_cli(spec: &RunSpec, program: &Path, control: &Sender<Msg>) -> io::Resul
     match watch(&mut child, stdin_text, control) {
         Ok(run_over) => Ok(Cli { child, parser, warning, run_over }),
         Err(err) => {
-            // Nothing watches this CLI yet: stop it rather than leave it running unseen.
-            child.kill().and_then(|()| child.wait())?;
+            // The exit watcher starts last, so we still own the unreaped process group.
+            if let Err(cleanup) =
+                process::signal_group(child.id(), libc::SIGKILL).and_then(|()| child.wait())
+            {
+                return Err(io::Error::other(format!("{err}; could not clean up CLI: {cleanup}")));
+            }
             Err(err)
         }
     }
@@ -208,31 +217,55 @@ pub fn run(spec: RunSpec) -> Result<Done, Error> {
 }
 
 /// Spawns the threads that feed the prompt in and report output and exit to the driver.
-/// Returns the pipe whose closing tells the output readers that the run is over.
+/// Returns the pipe whose closing releases the other pipe workers.
 fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) -> io::Result<PipeWriter> {
     let (run_over, hold) = io::pipe()?;
+    let stdin_run_over = run_over.try_clone()?;
     let stderr_run_over = run_over.try_clone()?;
-    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
+    process::set_nonblocking(stdin.as_raw_fd())?;
     let pid = child.id();
 
     let tx = control.clone();
-    thread::spawn(move || {
-        if let Err(err) = stdin.write_all(stdin_text.as_bytes()) {
+    thread::Builder::new().spawn(move || {
+        if let Err(err) = feed_prompt(stdin, stdin_text.as_bytes(), &stdin_run_over) {
             report(&tx, Msg::Diagnostic(format!("pneuma: could not send the prompt: {err}")));
         }
-    });
+    })?;
     let tx = control.clone();
-    thread::spawn(move || pump(stdout, &run_over, &tx, Msg::Stdout));
+    thread::Builder::new().spawn(move || pump(stdout, &run_over, &tx, Msg::Stdout))?;
     let tx = control.clone();
-    thread::spawn(move || pump(stderr, &stderr_run_over, &tx, Msg::Diagnostic));
+    thread::Builder::new().spawn(move || pump(stderr, &stderr_run_over, &tx, Msg::Diagnostic))?;
     let tx = control.clone();
-    thread::spawn(move || match process::wait_for_exit(pid) {
+    thread::Builder::new().spawn(move || match process::wait_for_exit(pid) {
         Ok(()) => report(&tx, Msg::Exited),
         Err(err) => report(&tx, Msg::WatchFailed(format!("pneuma: lost the process: {err}"))),
-    });
+    })?;
     Ok(hold)
+}
+
+fn feed_prompt(mut stdin: ChildStdin, mut prompt: &[u8], run_over: &PipeReader) -> io::Result<()> {
+    while !prompt.is_empty() {
+        if !process::wait_ready(stdin.as_raw_fd(), run_over.as_raw_fd(), libc::POLLOUT)? {
+            break;
+        }
+        match stdin.write(prompt) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                assert!(written <= prompt.len(), "cannot write more bytes than requested");
+                prompt = &prompt[written..];
+            }
+            Err(err)
+                if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn report(tx: &Sender<Msg>, msg: Msg) {
@@ -252,7 +285,7 @@ fn pump(
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        match process::wait_readable(stream.as_raw_fd(), run_over.as_raw_fd()) {
+        match process::wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN) {
             Ok(true) => {}
             Ok(false) => return,
             Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: poll failed: {err}"))),
@@ -263,19 +296,26 @@ fn pump(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: read failed: {err}"))),
         };
-        // Only the new bytes can hold a line end: what was pending had none.
-        let mut searched = pending.len();
-        pending.extend_from_slice(&chunk[..read]);
-        while let Some(offset) = pending[searched..].iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=searched + offset).collect();
-            report(tx, wrap(line_of(&line)));
-            searched = 0;
+        for part in chunk[..read].split_inclusive(|&byte| byte == b'\n') {
+            pending.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                report(tx, wrap(line_of(&pending)));
+                pending.clear();
+            }
         }
     }
     if !pending.is_empty() {
         report(tx, wrap(line_of(&pending)));
     }
     report(tx, Msg::StreamClosed);
+}
+
+fn receive_until(inbox: &Receiver<Msg>, until: Instant) -> Result<Msg, RecvTimeoutError> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(RecvTimeoutError::Timeout);
+    }
+    inbox.recv_timeout(remaining)
 }
 
 struct Driver {
@@ -297,14 +337,14 @@ struct Driver {
     cost_usd: Option<f64>,
     diagnostics: String,
     warning: Option<String>,
-    /// Closes when the driver ends, which releases the output readers.
-    _run_over: PipeWriter,
+    /// Closes when the driver ends, which releases the pipe workers.
+    run_over: PipeWriter,
 }
 
 impl Driver {
     fn new(
         cli: Cli,
-        spec: &RunSpec,
+        spec: RunSpec,
         started: Instant,
         inbox: Receiver<Msg>,
         events: Sender<Event>,
@@ -326,7 +366,7 @@ impl Driver {
             cost_usd: None,
             diagnostics: String::new(),
             warning: cli.warning,
-            _run_over: cli.run_over,
+            run_over: cli.run_over,
         }
     }
 
@@ -345,7 +385,8 @@ impl Driver {
             Err(problem) => self.warning = Some(problem),
         }
         let done = self.finish(stopped, exit);
-        self.emit(Event::Done(done));
+        drop(self.run_over);
+        let _ = self.events.send(Event::Done(done));
     }
 
     /// Handles output until the CLI exits. Returns why Pneuma stopped it, if it did.
@@ -357,8 +398,7 @@ impl Driver {
         loop {
             // The clock is checked before the queue: steady output must not put off a limit.
             let msg = match wake {
-                Some(at) if Instant::now() >= at => Err(RecvTimeoutError::Timeout),
-                Some(at) => self.inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+                Some(at) => receive_until(&self.inbox, at),
                 None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match msg {
@@ -408,7 +448,7 @@ impl Driver {
     fn drain_output(&mut self) {
         let until = Instant::now() + DRAIN;
         while self.open_streams > 0 {
-            match self.inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            match receive_until(&self.inbox, until) {
                 Ok(msg) => self.absorb(msg),
                 Err(_) => break,
             }
@@ -509,5 +549,19 @@ impl Driver {
             "" => what,
             tail => format!("{what}: {tail}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_message_cannot_extend_a_deadline() {
+        let (tx, inbox) = mpsc::channel();
+        tx.send(Msg::Stdout("late output".into())).unwrap();
+        let deadline = Instant::now();
+        assert!(matches!(receive_until(&inbox, deadline), Err(RecvTimeoutError::Timeout)));
+        assert!(matches!(inbox.try_recv(), Ok(Msg::Stdout(line)) if line == "late output"));
     }
 }

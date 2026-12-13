@@ -5,12 +5,14 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use pneuma::{Canceller, Done, RunSpec, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, futures::OwnedNotified, mpsc, watch};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Job {
@@ -94,13 +96,34 @@ pub struct Entry {
     parent: Option<usize>,
     children: Vec<usize>,
     pub dependencies: Vec<usize>,
+    remaining: usize,
     dependents: Vec<usize>,
     open: usize,
+    closed: Option<Arc<Notify>>,
     total_tokens: u64,
     total_cost: Option<f64>,
 }
 
 impl Entry {
+    fn release_inputs(&mut self) {
+        debug_assert!(self.started || self.done.is_some());
+        let spec = &mut self.job.spec;
+        if let Some((first, _)) = spec.prompt.split_once('\n') {
+            spec.prompt = first.strip_suffix('\r').unwrap_or(first).to_owned();
+        }
+        spec.extra_system = None;
+        debug_assert!(!spec.prompt.contains('\n'));
+    }
+
+    pub fn on_close(&mut self) -> Option<OwnedNotified> {
+        if self.open == 0 {
+            debug_assert!(self.done.is_some());
+            debug_assert!(self.closed.is_none());
+            return None;
+        }
+        Some(self.closed.get_or_insert_default().clone().notified_owned())
+    }
+
     pub fn peer(&self) -> Value {
         let spec = &self.job.spec;
         let status = match &self.done {
@@ -140,9 +163,10 @@ pub struct Ledger {
     latest: HashMap<String, usize>,
     pub inboxes: HashMap<String, Vec<Message>>,
     pub ready: Vec<usize>,
-    pub changed: watch::Sender<()>,
+    pub stops: watch::Sender<()>,
+    pub readers: HashMap<String, Arc<Notify>>,
     pub stopping: bool,
-    pub streams: Vec<mpsc::Sender<String>>,
+    pub streams: Vec<mpsc::Sender<Bytes>>,
     journal: Option<Journal>,
 }
 
@@ -184,7 +208,8 @@ impl Ledger {
             latest: HashMap::new(),
             inboxes: HashMap::new(),
             ready: Vec::new(),
-            changed: watch::channel(()).0,
+            stops: watch::channel(()).0,
+            readers: HashMap::new(),
             stopping: false,
             streams: Vec::new(),
             journal: None,
@@ -300,10 +325,17 @@ impl Ledger {
                     .append(line.as_bytes(), Write::write_all)
                     .map_err(|e| format!("writing state: {e}"))?;
             }
-            self.streams.retain(|tx| tx.try_send(line.clone()).is_ok());
+            let line = Bytes::from(line);
+            self.streams.retain(|tx| match tx.try_send(line.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    eprintln!("pneuma: closing slow /events stream, queue full");
+                    false
+                }
+            });
         }
         self.apply(change);
-        self.changed.send_replace(());
         Ok(())
     }
 
@@ -325,9 +357,7 @@ impl Ledger {
                 let run = &mut self.runs[key];
                 assert!(!run.started && run.done.is_none());
                 run.started = true;
-                let spec = &mut run.job.spec;
-                spec.prompt = spec.prompt.lines().next().unwrap_or_default().into();
-                spec.extra_system = None;
+                run.release_inputs();
             }
             Change::Finished { id, done, ts } => self.finish(id, done, ts),
             Change::Cancel { id, run } => {
@@ -348,6 +378,7 @@ impl Ledger {
                         self.ready.push(key);
                     }
                 }
+                self.stops.send_replace(());
             }
             Change::Send { message } => self.deliver(message),
             Change::Consume { id } => {
@@ -357,6 +388,9 @@ impl Ledger {
     }
 
     fn deliver(&mut self, message: Message) {
+        if let Some(readers) = self.readers.remove(&message.to) {
+            readers.notify_waiters();
+        }
         self.inboxes.entry(message.to.clone()).or_default().push(message);
     }
 
@@ -368,6 +402,11 @@ impl Ledger {
             let run = &mut self.runs[key];
             assert!(run.open > 0);
             run.open -= 1;
+            if run.open == 0 {
+                if let Some(closed) = run.closed.take() {
+                    closed.notify_waiters();
+                }
+            }
             run.total_tokens += done.tokens.total();
             if let Some(cost) = done.cost_usd {
                 *run.total_cost.get_or_insert(0.) += cost;
@@ -382,9 +421,22 @@ impl Ledger {
         }
         let run = &mut self.runs[key];
         run.cancel = None;
+        let failed = done.status != Status::Ok;
         assert!(run.done.replace(done).is_none());
-        let dependents = std::mem::take(&mut run.dependents);
-        self.ready.extend(dependents);
+        if !run.started {
+            run.release_inputs();
+        }
+        for dependent in std::mem::take(&mut run.dependents) {
+            let next = &mut self.runs[dependent];
+            assert!(next.remaining > 0);
+            next.remaining -= 1;
+            if (failed || next.remaining == 0) && next.done.is_none() {
+                self.ready.push(dependent);
+            }
+        }
+        if self.stopping {
+            self.stops.send_replace(());
+        }
     }
 
     fn insert(&mut self, job: Job) {
@@ -400,19 +452,23 @@ impl Ledger {
             ancestor = run.parent;
         }
         let dependencies: Vec<_> = job.after.iter().map(|id| self.latest[id]).collect();
+        let mut remaining = 0;
         for &dep in &dependencies {
             let dependency = &mut self.runs[dep];
             if dependency.done.is_none() {
                 dependency.dependents.push(key);
+                remaining += 1;
             }
         }
         if let Some(previous) = self.latest.insert(job.id.clone(), key) {
             assert!(self.runs[previous].done.is_some());
+            self.runs[previous].job.spec.prompt = String::new();
         }
         let entry = Entry {
             job,
             parent,
             dependencies,
+            remaining,
             started: false,
             cancelled: false,
             cancel: None,
@@ -420,6 +476,7 @@ impl Ledger {
             children: vec![],
             dependents: vec![],
             open: 1,
+            closed: None,
             total_tokens: 0,
             total_cost: None,
         };
@@ -542,5 +599,63 @@ mod tests {
         assert_eq!(record["total_cost_usd"], 0.75);
         assert_eq!(ledger.record(ledger.key("child").unwrap()).unwrap()["total_tokens"], 8);
         assert_eq!(ledger.inboxes["child"][0].from, "leaf");
+    }
+
+    #[test]
+    fn blocked_jobs_release_inputs_and_reused_names_release_old_previews() {
+        let mut ledger = Ledger::open(None).unwrap();
+        let mut blocked = job("queued", None, 0);
+        blocked.spec.prompt = format!("task\n{}", "x".repeat(100_000));
+        blocked.spec.extra_system = Some("y".repeat(100_000));
+        let key = ledger.register(blocked).unwrap();
+        let done = crate::unstarted(Status::Blocked, None, Instant::now());
+        ledger.commit(Change::Finished { id: "queued".into(), done, ts: now() }).unwrap();
+        assert_eq!(ledger.runs[key].peer()["task"], "task");
+        assert!(ledger.runs[key].job.spec.extra_system.is_none());
+        assert!(ledger.runs[key].job.spec.prompt.capacity() < 100_000);
+        ledger.register(job("queued", None, 0)).unwrap();
+        assert_eq!(ledger.runs[key].job.spec.prompt.capacity(), 0);
+        assert_eq!(ledger.record(key).unwrap()["status"], "blocked");
+    }
+
+    #[test]
+    fn a_follow_up_only_needs_rescheduling_on_failure_or_the_last_success() {
+        let mut ledger = Ledger::open(None).unwrap();
+        let mut follow_up = job("end", None, 0);
+        for id in ["a", "b", "c"] {
+            ledger.register(job(id, None, 0)).unwrap();
+            follow_up.after.push(id.into());
+        }
+        let key = ledger.register(follow_up).unwrap();
+        ledger.ready.clear();
+        let finish = |ledger: &mut Ledger, id: &str, status| {
+            let done = Done { status, ..crate::unstarted(Status::Failed, None, Instant::now()) };
+            ledger.commit(Change::Finished { id: id.into(), done, ts: now() }).unwrap();
+        };
+        finish(&mut ledger, "a", Status::Ok);
+        assert!(ledger.ready.is_empty());
+        finish(&mut ledger, "b", Status::Failed);
+        assert_eq!(ledger.ready.pop(), Some(key));
+        finish(&mut ledger, "end", Status::Blocked);
+        finish(&mut ledger, "c", Status::Ok);
+        assert!(ledger.ready.is_empty());
+    }
+
+    #[test]
+    fn subscribers_share_the_journal_line_and_slow_readers_are_disconnected() {
+        let mut ledger = Ledger::open(None).unwrap();
+        let (first, mut rx) = mpsc::channel(1);
+        let (second, mut other) = mpsc::channel(1);
+        ledger.streams.extend([first, second]);
+        ledger.register(job("one", None, 0)).unwrap();
+        let line = rx.try_recv().unwrap();
+        ledger.register(job("two", None, 0)).unwrap();
+        assert_eq!(ledger.streams.len(), 1);
+        let copy = other.try_recv().unwrap();
+        assert_eq!(line.as_ptr(), copy.as_ptr());
+        assert!(other.is_closed());
+        assert!(line.ends_with(b"\n"));
+        let change: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(change["job"]["id"], "two");
     }
 }

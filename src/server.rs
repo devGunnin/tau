@@ -5,14 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pneuma::{Event, Lineage, Run, Status};
+use pneuma::{Done, Event, Lineage, RunSpec, Status};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -52,13 +52,15 @@ pub fn start(listen: &str, path: Option<&Path>) -> Result<Bus, String> {
     bus.resume()?;
     drop(_guard);
     let handle = bus.clone();
-    std::thread::spawn(move || {
-        runtime.block_on(async move {
-            if let Err(e) = axum::serve(listener, routes(bus, &token)).await {
-                fatal(e.to_string());
-            }
+    std::thread::Builder::new()
+        .spawn(move || {
+            runtime.block_on(async move {
+                if let Err(e) = axum::serve(listener, routes(bus, &token)).await {
+                    fatal(e.to_string());
+                }
+            })
         })
-    });
+        .map_err(|e| format!("start bus thread: {e}"))?;
     Ok(handle)
 }
 
@@ -81,14 +83,16 @@ fn routes(bus: Bus, token: &str) -> Router {
         .with_state(bus)
 }
 
-fn stream(rx: mpsc::Receiver<String>) -> Response {
+fn stream(rx: mpsc::Receiver<impl Into<Bytes> + Send + 'static>) -> Response {
     let body = Body::from_stream(ReceiverStream::new(rx).map(Ok::<_, Infallible>));
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
 }
 
 async fn events(State(bus): State<Bus>) -> Response {
     let (tx, rx) = mpsc::channel(128);
-    bus.lock().streams.push(tx);
+    let mut ledger = bus.lock();
+    ledger.streams.retain(|tx| !tx.is_closed());
+    ledger.streams.push(tx);
     stream(rx)
 }
 
@@ -123,21 +127,36 @@ async fn cancel(State(bus): State<Bus>, Json(target): Json<CancelTarget>) -> Rep
 }
 
 async fn inbox(State(bus): State<Bus>, Json(target): Json<Target>) -> Reply {
-    match bus
-        .until(target.timeout, |ledger| {
-            ledger.key(&target.id)?;
-            let Some(messages) = ledger.inboxes.get(&target.id) else {
-                return Ok(None);
+    let timeout = duration(target.timeout)?;
+    let waiting = async {
+        loop {
+            let incoming = {
+                let mut ledger = bus.lock();
+                ledger.key(&target.id).map_err(bad)?;
+                if let Some(messages) = ledger.inboxes.get(&target.id) {
+                    debug_assert!(!messages.is_empty());
+                    let result = Json(messages).into_response();
+                    ledger.commit(Change::Consume { id: target.id.clone() }).map_err(bad)?;
+                    return Ok(result);
+                }
+                if timeout == Some(Duration::ZERO) {
+                    return Ok(Json(json!([])).into_response());
+                }
+                ledger.readers.entry(target.id.clone()).or_default().clone().notified_owned()
             };
-            let result = json!(messages);
-            ledger.commit(Change::Consume { id: target.id.clone() })?;
-            Ok(Some(result))
-        })
-        .await
-    {
-        Err((StatusCode::REQUEST_TIMEOUT, _)) => Ok(Json(json!([])).into_response()),
-        other => other,
+            incoming.await;
+        }
+    };
+    match timeout {
+        None => waiting.await,
+        Some(limit) => tokio::time::timeout(limit, waiting)
+            .await
+            .unwrap_or_else(|_| Ok(Json(json!([])).into_response())),
     }
+}
+
+fn duration(seconds: Option<f64>) -> Result<Option<Duration>, (StatusCode, String)> {
+    seconds.map(Duration::try_from_secs_f64).transpose().map_err(|e| bad(e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -147,16 +166,28 @@ struct Wait {
 }
 
 async fn wait(State(bus): State<Bus>, Json(request): Json<Wait>) -> Reply {
-    bus.until(request.timeout, |ledger| {
-        let mut records = Vec::new();
-        for id in &request.ids {
-            if let Some(record) = ledger.record(ledger.key(id)?) {
-                records.push(record);
-            }
+    let timeout = duration(request.timeout)?;
+    let keys = {
+        let ledger = bus.lock();
+        request.ids.iter().map(|id| ledger.key(id)).collect::<Result<Vec<_>, _>>().map_err(bad)?
+    };
+    let waiting = async {
+        for &key in &keys {
+            bus.wait_for_tree(key).await;
         }
-        Ok((records.len() == request.ids.len()).then_some(Value::Array(records)))
-    })
-    .await
+    };
+    match timeout {
+        None => waiting.await,
+        Some(limit) => tokio::time::timeout(limit, waiting)
+            .await
+            .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "wait timed out".into()))?,
+    }
+    let ledger = bus.lock();
+    let records: Vec<_> =
+        keys.iter().map(|&key| ledger.record(key).expect("tree closed")).collect();
+    debug_assert_eq!(records.len(), request.ids.len());
+    drop(ledger);
+    Ok(Json(records).into_response())
 }
 
 async fn register(State(bus): State<Bus>, Json(job): Json<Job>) -> Reply {
@@ -172,23 +203,19 @@ async fn register(State(bus): State<Bus>, Json(job): Json<Job>) -> Reply {
     }
     let (tx, rx) = mpsc::channel(64);
     bus.schedule(&mut ledger, Some((key, tx.clone()))).map_err(bad)?;
-    let mut changes = ledger.changed.subscribe();
     drop(ledger);
     tokio::spawn(async move {
-        loop {
-            let result = bus.lock().record(key);
-            if let Some(record) = result {
+        tokio::select! {
+            biased;
+            _ = bus.wait_for_tree(key) => {
+                let record = bus.lock().record(key).expect("tree closed");
                 // The client may have gone away since the engine stopped.
                 let _ = tx.send(format!("{record}\n")).await;
-                break;
             }
-            tokio::select! {
-                changed = changes.changed() => changed.expect("bus owns the sender"),
-                _ = tx.closed() => {
-                    if let Err((_, e)) = cancel(State(bus), Json(CancelTarget { id, run: Some(key) })).await {
-                        fatal(e);
-                    }
-                    break;
+            _ = tx.closed() => {
+                let target = CancelTarget { id, run: Some(key) };
+                if let Err((_, e)) = cancel(State(bus.clone()), Json(target)).await {
+                    fatal(e);
                 }
             }
         }
@@ -202,47 +229,38 @@ impl Bus {
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
+        let mut active = Vec::new();
         let mut changes = {
             let mut ledger = self.lock();
             ledger.stopping = true;
-            for cancel in ledger.runs.iter().filter_map(|r| r.cancel.as_ref()) {
-                cancel.cancel();
+            for (key, run) in ledger.runs.iter().enumerate() {
+                if run.started && run.done.is_none() {
+                    active.push(key);
+                    if let Some(cancel) = &run.cancel {
+                        cancel.cancel();
+                    }
+                }
             }
-            ledger.changed.subscribe()
+            ledger.stops.send_replace(());
+            ledger.stops.subscribe()
         };
         let runtime =
             tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
         runtime.block_on(async {
-            while self.lock().runs.iter().any(|r| r.cancel.is_some()) {
-                changes.changed().await.expect("bus still owns the sender");
+            for key in active {
+                while self.lock().runs[key].done.is_none() {
+                    changes.changed().await.expect("bus still owns the sender");
+                }
             }
         });
         Ok(())
     }
 
-    async fn until(
-        &self,
-        seconds: Option<f64>,
-        mut check: impl FnMut(&mut Ledger) -> Result<Option<Value>, String>,
-    ) -> Reply {
-        let mut changes = self.lock().changed.subscribe();
-        let waiting = async {
-            loop {
-                if let Some(result) = check(&mut self.lock()).map_err(bad)? {
-                    debug_assert!(result.is_array(), "wait and inbox return lists");
-                    return Ok(Json(result).into_response());
-                }
-                changes.changed().await.expect("bus owns the sender");
-            }
-        };
-        let Some(seconds) = seconds else {
-            return waiting.await;
-        };
-        let duration = Duration::try_from_secs_f64(seconds).map_err(|e| bad(e.to_string()))?;
-        debug_assert!(seconds.is_finite() && seconds >= 0.);
-        tokio::time::timeout(duration, waiting)
-            .await
-            .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "wait timed out".into()))?
+    async fn wait_for_tree(&self, key: usize) {
+        let closed = self.lock().runs[key].on_close();
+        if let Some(closed) = closed {
+            closed.await;
+        }
     }
 
     fn resume(&self) -> Result<(), String> {
@@ -300,43 +318,89 @@ impl Bus {
                 max_depth: job.max_depth,
             });
             ledger.commit(Change::Started { id: id.clone() })?;
-            match pneuma::start(spec) {
-                Ok(engine) => {
-                    ledger.runs[key].cancel = Some(engine.canceller());
-                    let tx = output
-                        .as_ref()
-                        .filter(|(target, _)| *target == key)
-                        .map(|(_, tx)| tx.clone());
-                    let bus = self.clone();
-                    tokio::task::spawn_blocking(move || bus.drive(key, id, engine, tx));
-                }
-                Err(err) => {
-                    let done = unstarted(Status::Failed, Some(err.to_string()), Instant::now());
-                    ledger.commit(Change::Finished { id, done, ts: now() })?;
-                }
+            let tx = output.as_ref().filter(|(target, _)| *target == key).map(|(_, tx)| tx.clone());
+            let bus = self.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let worker = std::thread::Builder::new().spawn(move || {
+                let _guard = runtime.enter();
+                bus.drive(key, spec, tx);
+            });
+            if let Err(err) = worker {
+                let error = format!("start bus worker: {err}");
+                let done = unstarted(Status::Failed, Some(error), Instant::now());
+                ledger.commit(Change::Finished { id, done, ts: now() })?;
             }
         }
         Ok(())
     }
 
-    fn drive(&self, key: usize, id: String, mut run: Run, output: Option<Output>) {
+    fn forward(&self, key: usize, tx: &Output, line: String) -> bool {
+        let line = match tx.try_send(line) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(line)) => line,
+        };
+        // A client that stops reading must not prevent cancellation or journal cleanup.
+        let mut stops = self.lock().stops.subscribe();
+        let cancelled = async {
+            loop {
+                {
+                    let ledger = self.lock();
+                    if ledger.stopping || ledger.runs[key].cancelled {
+                        return;
+                    }
+                }
+                stops.changed().await.expect("bus owns the sender");
+            }
+        };
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                result = tx.send(line) => result.is_ok(),
+                _ = cancelled => false,
+            }
+        })
+    }
+
+    fn execute(&self, key: usize, spec: RunSpec, output: Option<Output>) -> Done {
+        let mut run = {
+            let mut ledger = self.lock();
+            let entry = &ledger.runs[key];
+            assert!(entry.started && entry.done.is_none());
+            assert!(entry.cancel.is_none());
+            if ledger.stopping || entry.cancelled {
+                return unstarted(Status::Cancelled, None, Instant::now());
+            }
+            match pneuma::start(spec) {
+                Ok(run) => {
+                    ledger.runs[key].cancel = Some(run.canceller());
+                    run
+                }
+                Err(err) => {
+                    return unstarted(Status::Failed, Some(err.to_string()), Instant::now());
+                }
+            }
+        };
         if let Some(tx) = output {
             for event in run.by_ref() {
                 if matches!(event, Event::Done(_)) {
                     break;
                 }
                 let line = serde_json::to_string(&event).expect("events serialize") + "\n";
-                if tx.blocking_send(line).is_err() {
+                if !self.forward(key, &tx, line) {
                     run.cancel();
                     break;
                 }
             }
         }
-        let mut done = run.wait();
+        run.wait()
+    }
+
+    fn drive(&self, key: usize, spec: RunSpec, output: Option<Output>) {
+        let mut done = self.execute(key, spec, output);
         let mut ledger = self.lock();
+        let id = ledger.runs[key].job.id.clone();
         assert_eq!(ledger.key(&id), Ok(key));
         assert!(ledger.runs[key].started);
-        assert!(ledger.runs[key].cancel.is_some());
         if done.status == Status::TimedOut {
             if let Err(e) = ledger.commit(Change::Cancel { id: id.clone(), run: None }) {
                 fatal(e);
@@ -377,5 +441,68 @@ mod tests {
         assert!(runtime.block_on(peers(State(bus.clone()))).0.is_empty());
         bus.shutdown().unwrap();
         assert!(bus.lock().stopping);
+    }
+
+    fn test_bus() -> Bus {
+        Bus {
+            url: "http://127.0.0.1:0/#test".into(),
+            ledger: Arc::new(Mutex::new(Ledger::open(None).unwrap())),
+        }
+    }
+
+    fn add_run(bus: &Bus, id: &str) -> usize {
+        let job = json!({"id":id,"engine":"codex","model":"m","effort":"low","prompt":"go"});
+        bus.lock().register(serde_json::from_value(job).unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_releases_a_writer_even_when_its_client_stops_reading() {
+        let bus = test_bus();
+        let key = add_run(&bus, "stalled");
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(bus.forward(key, &tx, "first".into()));
+        let writer = bus.clone();
+        let task = tokio::task::spawn_blocking(move || writer.forward(key, &tx, "second".into()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bus.lock().stops.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            bus.lock().cancel("stalled".into(), None).unwrap();
+            assert!(!task.await.unwrap());
+        })
+        .await
+        .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "first");
+        assert!(rx.is_closed());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_pins_all_names_before_waiting_for_the_first_tree() {
+        let bus = test_bus();
+        let finish = |id: &str, text: &str| {
+            let mut done = unstarted(Status::Failed, None, Instant::now());
+            done.final_text = text.into();
+            bus.lock().commit(Change::Finished { id: id.into(), done, ts: now() }).unwrap();
+        };
+        add_run(&bus, "running");
+        add_run(&bus, "named");
+        finish("named", "original");
+        let request = Wait { ids: vec!["running".into(), "named".into()], timeout: Some(1.) };
+        let waiting = wait(State(bus.clone()), Json(request));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("returned while first run was still open"),
+            _ = std::future::ready(()) => {}
+        }
+        add_run(&bus, "named");
+        finish("named", "replacement");
+        finish("running", "finished");
+        let response = waiting.await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let records: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["final_text"], "finished");
+        assert_eq!(records[1]["final_text"], "original");
     }
 }

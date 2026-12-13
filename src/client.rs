@@ -2,6 +2,7 @@ use std::env;
 use std::io::BufReader;
 use std::process::ExitCode;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use ureq::http::Response;
 use ureq::{Agent, Body};
@@ -29,17 +30,22 @@ impl Client {
         Ok(Self { agent: config.into(), url: url.into(), token: token.into() })
     }
 
-    pub fn request(&self, route: &str, data: Value) -> Result<Response<Body>, String> {
+    pub fn request(
+        &self,
+        route: &str,
+        data: Option<&impl Serialize>,
+    ) -> Result<Response<Body>, String> {
         let url = format!("{}/{route}", self.url);
         let auth = format!("Bearer {}", self.token);
-        let response = if data.is_null() {
-            self.agent.get(url).header("Authorization", auth).call()
-        } else {
+        let response = if let Some(data) = data {
+            let body = serde_json::to_vec(data).map_err(|e| format!("bus {route}: {e}"))?;
             self.agent
                 .post(url)
                 .header("Authorization", auth)
                 .header("Content-Type", "application/json")
-                .send(data.to_string())
+                .send(body)
+        } else {
+            self.agent.get(url).header("Authorization", auth).call()
         }
         .map_err(|e| format!("bus {route}: {e}"))?;
         let status = response.status();
@@ -51,7 +57,7 @@ impl Client {
     }
 
     pub fn cancel(&self, id: &str, run: Option<usize>) -> Result<(), String> {
-        self.request("cancel", json!({"id":id,"run":run}))?;
+        self.request("cancel", Some(&json!({"id":id,"run":run})))?;
         Ok(())
     }
 }
@@ -64,7 +70,7 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
     let cmd = cmd.as_str();
     debug_assert!(matches!(cmd, "peers" | "cancel" | "send" | "inbox" | "wait"));
     let data = match cmd {
-        "peers" if rest.is_empty() => Value::Null,
+        "peers" if rest.is_empty() => None,
         "cancel" if rest.len() == 1 => {
             client.cancel(&rest[0], None)?;
             return Ok(ExitCode::SUCCESS);
@@ -75,7 +81,7 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
             } else {
                 rest[0].clone()
             };
-            client.request(cmd, json!({"from":current()?,"to":to,"text":rest[1]}))?;
+            client.request(cmd, Some(&json!({"from":current()?,"to":to,"text":rest[1]})))?;
             return Ok(ExitCode::SUCCESS);
         }
         "inbox" => {
@@ -86,17 +92,17 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
                 [flag, seconds] if flag == "--wait" => Some(seconds_value(seconds)?),
                 _ => return Err("expected inbox [--wait [SECS]]".into()),
             };
-            json!({"id":current()?,"timeout":timeout})
+            Some(json!({"id":current()?,"timeout":timeout}))
         }
-        "wait" => wait_args(rest)?,
+        "wait" => Some(wait_args(rest)?),
         _ => return Err(format!("invalid {cmd} arguments")),
     };
-    let body = client.request(cmd, data)?.into_body();
+    let body = client.request(cmd, data.as_ref())?.into_body();
     let items: Vec<Value> =
         serde_json::from_reader(BufReader::new(body.into_reader())).map_err(|e| e.to_string())?;
     if rest == ["--hook"] && cmd == "inbox" {
         if !items.is_empty() {
-            let text = json!(items).to_string();
+            let text = Value::Array(items).to_string();
             println!(
                 "{}",
                 json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":text}})
