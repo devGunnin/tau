@@ -57,7 +57,14 @@ pub(crate) fn parser(spec: &RunSpec) -> (Codex, Option<String>) {
     let Some(session) = spec.resume.as_deref() else {
         return (Codex::default(), None);
     };
-    match session_total(session) {
+    let recorded = session_total(session).and_then(|counts| {
+        if counts.complete() {
+            Ok(counts)
+        } else {
+            Err(format!("incomplete token counts for codex session {session}"))
+        }
+    });
+    match recorded {
         Ok(baseline) => (Codex { baseline, ..Codex::default() }, None),
         Err(problem) => {
             let warning = format!("{problem}: token counts include the session's earlier runs");
@@ -67,7 +74,7 @@ pub(crate) fn parser(spec: &RunSpec) -> (Codex, Option<String>) {
 }
 
 /// A session's lifetime usage, from the rollout file Codex keeps under its home.
-fn session_total(session: &str) -> Result<Tokens, String> {
+fn session_total(session: &str) -> Result<Snapshot, String> {
     const DATE_DIRS: u8 = 3;
     let home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -83,7 +90,7 @@ fn session_total(session: &str) -> Result<Tokens, String> {
     recorded_total(&rollout).map_err(unreadable)?.ok_or_else(|| problem("has no token counts"))
 }
 
-fn recorded_total(rollout: &Path) -> io::Result<Option<Tokens>> {
+fn recorded_total(rollout: &Path) -> io::Result<Option<Snapshot>> {
     const TAIL: u64 = 64 * 1024;
     let file = File::open(rollout)?;
     let length = file.metadata()?.len();
@@ -95,7 +102,7 @@ fn recorded_total(rollout: &Path) -> io::Result<Option<Tokens>> {
         let position = reader.seek(SeekFrom::Start(offset))?;
         debug_assert_eq!(position, offset);
         reader.skip_until(b'\n')?;
-        match read_snapshot(&mut reader) {
+        match read_snapshot(&mut reader, true) {
             Ok(Some(tokens)) => return Ok(Some(tokens)),
             Ok(None) => reader.rewind()?,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => reader.rewind()?,
@@ -103,11 +110,11 @@ fn recorded_total(rollout: &Path) -> io::Result<Option<Tokens>> {
         }
         debug_assert_eq!(reader.stream_position()?, 0);
     }
-    read_snapshot(&mut reader)
+    read_snapshot(&mut reader, false)
 }
 
-fn read_snapshot(reader: &mut impl BufRead) -> io::Result<Option<Tokens>> {
-    let mut total = None;
+fn read_snapshot(reader: &mut impl BufRead, tail_only: bool) -> io::Result<Option<Snapshot>> {
+    let mut total = None::<Snapshot>;
     let mut line = String::new();
     loop {
         line.clear();
@@ -129,12 +136,13 @@ fn read_snapshot(reader: &mut impl BufRead) -> io::Result<Option<Tokens>> {
         if record["type"] != "event_msg" || payload["type"] != "token_count" {
             continue;
         }
-        let usage = &payload["info"]["total_token_usage"];
-        if let Some(usage) = tokens_of(usage) {
-            total = Some(usage);
-        }
+        let Some(update) = Snapshot::read(&payload["info"]["total_token_usage"]) else {
+            continue;
+        };
+        total = Some(update.fill_missing(total.unwrap_or_default()));
     }
-    Ok(total)
+    // An incomplete tail may need an earlier snapshot from before the seek.
+    Ok(total.filter(|counts| !tail_only || (counts.complete() && counts.cache_read.is_some())))
 }
 
 /// Looks for `sessions/YYYY/MM/DD/rollout-<time>-<session>.jsonl`.
@@ -162,25 +170,66 @@ fn find_rollout(dir: &Path, suffix: &str, depth: u8) -> io::Result<Option<PathBu
     Ok(None)
 }
 
-/// Codex counts cached tokens inside `input_tokens`; Pneuma's fields are disjoint.
-fn tokens_of(usage: &Value) -> Option<Tokens> {
-    let counts =
-        ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"]
-            .map(|key| usage[key].as_u64());
-    if counts.iter().all(Option::is_none) {
-        return None;
+/// Codex reports cumulative, cache-inclusive input. Missing fields are distinct from zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Snapshot {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+}
+
+impl Snapshot {
+    fn read(usage: &Value) -> Option<Self> {
+        let counts = Self {
+            input: usage["input_tokens"].as_u64(),
+            output: usage["output_tokens"].as_u64(),
+            cache_read: usage["cached_input_tokens"].as_u64(),
+            cache_write: usage["cache_write_input_tokens"].as_u64(),
+        };
+        (counts != Self::default()).then_some(counts)
     }
-    let [input, output, cache_read, cache_write] = counts.map(Option::unwrap_or_default);
-    let input = input.saturating_sub(cache_read).saturating_sub(cache_write);
-    Some(Tokens { input, output, cache_read, cache_write })
+
+    fn complete(self) -> bool {
+        self.input.is_some() && self.output.is_some()
+    }
+
+    fn fill_missing(self, earlier: Self) -> Self {
+        Self {
+            input: self.input.or(earlier.input),
+            output: self.output.or(earlier.output),
+            cache_read: self.cache_read.or(earlier.cache_read),
+            cache_write: self.cache_write.or(earlier.cache_write),
+        }
+    }
+
+    fn since(self, baseline: Self) -> Tokens {
+        let delta = |now: Option<u64>, before: Option<u64>| {
+            now.unwrap_or_default().saturating_sub(before.unwrap_or_default())
+        };
+        let read = delta(self.cache_read, baseline.cache_read);
+        let write = delta(self.cache_write, baseline.cache_write);
+        let output = delta(self.output, baseline.output);
+        let Some(_) = self.input else {
+            return Tokens { input: 0, output, cache_read: read, cache_write: write };
+        };
+        // Without earlier cache detail, its apparent increase can exceed all new input.
+        let input = delta(self.input, baseline.input);
+        let cache_read = read.min(input);
+        let cache_write = write.min(input - cache_read);
+        let uncached = input - cache_read - cache_write;
+        debug_assert_eq!(uncached + cache_read + cache_write, input);
+        debug_assert!(cache_read <= read && cache_write <= write);
+        Tokens { input: uncached, output, cache_read, cache_write }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Codex {
     /// Codex reports a session's lifetime usage; this is the part from before this run.
-    baseline: Tokens,
+    baseline: Snapshot,
     announced: HashSet<String>,
-    usage_reported: bool,
+    reported: Option<Snapshot>,
     last_text: String,
     verdict: Option<Verdict>,
     /// The last `error` line: fatal only if no turn completes after it.
@@ -200,10 +249,11 @@ impl Parser for Codex {
                 self.item(&line["item"], kind == "item.completed", &mut events);
             }
             "turn.completed" => {
-                if let Some(total) = tokens_of(&line["usage"]) {
-                    let tokens = total.saturating_sub(&self.baseline);
-                    events.push(Event::Usage { tokens, cost_usd: None });
-                    self.usage_reported = true;
+                if let Some(update) = Snapshot::read(&line["usage"]) {
+                    let total = update.fill_missing(self.reported.unwrap_or_default());
+                    self.reported = Some(total);
+                    events
+                        .push(Event::Usage { tokens: total.since(self.baseline), cost_usd: None });
                 }
                 self.verdict = Some(Ok(self.last_text.clone()));
             }
@@ -220,7 +270,7 @@ impl Parser for Codex {
 
     /// Use the session record when Codex did not print its usage.
     fn late_usage(&self, session: Option<&str>) -> Result<Option<Tokens>, String> {
-        if self.usage_reported {
+        if self.reported.is_some_and(|counts| counts.complete() || session.is_none()) {
             return Ok(None);
         }
         let completed = matches!(self.verdict, Some(Ok(_)));
@@ -233,9 +283,11 @@ impl Parser for Codex {
             };
         };
         let run = if completed { "completed" } else { "unfinished" };
-        let total = session_total(session)
-            .map_err(|problem| format!("{problem}: this {run} run's tokens are unknown"))?;
-        Ok(Some(total.saturating_sub(&self.baseline)))
+        let missing = if self.reported.is_some() { "incomplete" } else { "unknown" };
+        let recorded = session_total(session)
+            .map_err(|problem| format!("{problem}: this {run} run's tokens are {missing}"))?;
+        let total = self.reported.unwrap_or_default().fill_missing(recorded);
+        Ok(Some(total.since(self.baseline)))
     }
 }
 
@@ -365,11 +417,11 @@ mod tests {
         let end = parser.feed(&json!({"type": "turn.completed", "usage": {}}));
         assert_eq!(parser.verdict(), Some(&Ok(String::new())));
         assert!(end.is_empty());
-        assert!(!parser.usage_reported);
+        assert!(parser.reported.is_none());
         assert!(parser.late_usage(None).unwrap_err().ends_with("this run's tokens are unknown"));
         let zero = parser.feed(&json!({"type": "turn.completed", "usage": {"input_tokens": 0}}));
         assert_eq!(zero, [Event::Usage { tokens: Tokens::default(), cost_usd: None }]);
-        assert!(parser.usage_reported);
+        assert!(parser.reported.is_some());
         assert_eq!(parser.late_usage(None).unwrap(), None);
     }
 
@@ -381,6 +433,35 @@ mod tests {
         let changes = json!({"changes": [{"path": prefix}, {}, {"path": "/file"}]});
         assert_eq!(summarize(&changes), format!("{prefix}, …"));
         assert_eq!(summarize(&json!({"changes": [{"path": ""}, {"path": "a"}]})), ", a");
+    }
+
+    #[test]
+    fn partial_snapshots_retain_earlier_counters_across_the_tail_boundary() {
+        let snapshot = |counts: Value| {
+            json!({"type":"event_msg","payload":{"type":"token_count",
+            "info":{"total_token_usage":counts}}})
+        };
+        let first =
+            snapshot(json!({"input_tokens":1100,"cached_input_tokens":100,"output_tokens":45}));
+        let update = snapshot(json!({"output_tokens":46}));
+        let path = env::temp_dir().join(format!("pneuma-partial-{}", std::process::id()));
+        let baseline = Snapshot {
+            input: Some(1100),
+            output: Some(46),
+            cache_read: Some(100),
+            cache_write: None,
+        };
+        for gap in [0, 70_000] {
+            let text = json!({"text":"x".repeat(gap)});
+            fs::write(&path, format!("{first}\n{text}\n{update}\n")).unwrap();
+            assert_eq!(recorded_total(&path).unwrap(), Some(baseline));
+        }
+        fs::remove_file(path).unwrap();
+        let mut parser = Codex { baseline, ..Codex::default() };
+        let end = parser.feed(&json!({"type":"turn.completed",
+            "usage":{"input_tokens":1600,"output_tokens":50}}));
+        let tokens = Tokens { input: 500, output: 4, ..Tokens::default() };
+        assert_eq!(end, [Event::Usage { tokens, cost_usd: None }]);
     }
 
     #[test]
@@ -405,7 +486,10 @@ mod tests {
             io::ErrorKind::NotADirectory
         );
         let baseline = recorded_total(&rollout).unwrap().unwrap();
-        assert_eq!(baseline, Tokens { input: 1000, output: 45, cache_read: 100, cache_write: 0 });
+        assert_eq!(
+            baseline.since(Snapshot::default()),
+            Tokens { input: 1000, output: 45, cache_read: 100, cache_write: 0 }
+        );
 
         let unrelated = json!({"type": "event_msg", "payload": {"type": "other", "text": "token_count", "info": {
             "total_token_usage": {"input_tokens": 4000, "output_tokens": 100},

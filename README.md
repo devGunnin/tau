@@ -140,7 +140,9 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
 - Codex prints a session's lifetime usage, and only when a turn completes. Pneuma reads the
   session's record under `$CODEX_HOME/sessions` (default `~/.codex`) to subtract earlier
   runs and recover counts when the CLI omits usage or stops early. If the record is
-  missing or has no counts, `warning` says which numbers are affected.
+  missing or incomplete, `warning` says which numbers are affected. Without a resume
+  baseline, session totals appear only in `done` with the R7 warning. They are omitted
+  from `usage` so a client that loses `done` cannot mistake them for this run's tokens.
 
 ### Stopping
 

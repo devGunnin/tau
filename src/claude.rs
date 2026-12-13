@@ -41,6 +41,7 @@ pub(crate) struct Claude {
     /// Usage per assistant message id: the fallback total until the `result` line arrives.
     by_message: HashMap<String, Tokens>,
     running: Tokens,
+    cost_usd: Option<f64>,
     verdict: Option<Verdict>,
 }
 
@@ -78,26 +79,25 @@ impl Claude {
                 events.push(Event::Tool { name: name.into(), summary });
             }
         }
-        let Some((id, usage)) = message["id"].as_str().zip(tokens_of(&message["usage"])) else {
+        let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        // A message repeats its usage with every block: swap its old share for the new one.
-        let previous = match self.by_message.get_mut(id) {
-            Some(previous) if *previous == usage => return,
-            Some(previous) => std::mem::replace(previous, usage),
-            None => {
-                self.by_message.insert(id.into(), usage);
-                Tokens::default()
-            }
-        };
+        if self.verdict.is_some() {
+            return;
+        }
+        // Each block can update just part of the same message's usage.
+        let previous = self.by_message.get(id).copied().unwrap_or_default();
+        let usage = tokens_of(&message["usage"], previous);
+        if usage == previous {
+            return;
+        }
+        self.by_message.insert(id.into(), usage);
         let remaining = self.running.saturating_sub(&previous);
         debug_assert_eq!(remaining.plus(&previous), self.running);
         let total = remaining.plus(&usage);
         debug_assert_eq!(total.saturating_sub(&usage), remaining);
-        if total != self.running {
-            self.running = total;
-            events.push(Event::Usage { tokens: total, cost_usd: None });
-        }
+        self.running = total;
+        events.push(Event::Usage { tokens: total, cost_usd: None });
     }
 
     fn result(&mut self, line: &Value, events: &mut Vec<Event>) {
@@ -108,36 +108,36 @@ impl Claude {
         } else {
             Ok(text.into())
         });
-        let tokens = run_total(line).unwrap_or(self.running);
-        let cost_usd = line["total_cost_usd"].as_f64();
-        events.push(Event::Usage { tokens, cost_usd });
+        self.running = run_total(line, self.running);
+        self.cost_usd = line["total_cost_usd"].as_f64().or(self.cost_usd);
+        events.push(Event::Usage { tokens: self.running, cost_usd: self.cost_usd });
     }
 }
 
-fn tokens_of(usage: &Value) -> Option<Tokens> {
-    let keys =
-        ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
-    from_counts(keys.map(|key| usage[key].as_u64()))
-}
-
-fn from_counts(counts: [Option<u64>; 4]) -> Option<Tokens> {
-    if counts.iter().all(Option::is_none) {
-        return None;
+fn tokens_of(usage: &Value, previous: Tokens) -> Tokens {
+    Tokens {
+        input: usage["input_tokens"].as_u64().unwrap_or(previous.input),
+        output: usage["output_tokens"].as_u64().unwrap_or(previous.output),
+        cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(previous.cache_read),
+        cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(previous.cache_write),
     }
-    let [input, output, cache_read, cache_write] = counts.map(Option::unwrap_or_default);
-    Some(Tokens { input, output, cache_read, cache_write })
 }
 
-/// `modelUsage` covers every model the run used, subagents included; `usage` only the main loop.
-fn run_total(result: &Value) -> Option<Tokens> {
+/// Prefer all-model totals, then the main loop, then the messages, for each reported counter.
+fn run_total(result: &Value, previous: Tokens) -> Tokens {
+    let fallback = tokens_of(&result["usage"], previous);
     let Some(models) = result["modelUsage"].as_object() else {
-        return tokens_of(&result["usage"]);
+        return fallback;
     };
-    let keys = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"];
-    let sums = keys.map(|key| {
+    let sum = |key: &str| {
         models.values().filter_map(|model| model[key].as_u64()).reduce(u64::saturating_add)
-    });
-    from_counts(sums).or_else(|| tokens_of(&result["usage"]))
+    };
+    Tokens {
+        input: sum("inputTokens").unwrap_or(fallback.input),
+        output: sum("outputTokens").unwrap_or(fallback.output),
+        cache_read: sum("cacheReadInputTokens").unwrap_or(fallback.cache_read),
+        cache_write: sum("cacheCreationInputTokens").unwrap_or(fallback.cache_write),
+    }
 }
 
 /// One line saying what a tool call does: its most telling argument, else all of them.
@@ -254,7 +254,26 @@ mod tests {
             json!({"type":"result","modelUsage":{"main":{"costUSD":0.1}},"total_cost_usd":0.1});
         assert_eq!(parser.feed(&priced), [Event::Usage { tokens, cost_usd: Some(0.1) }]);
         let zero = json!({"type":"result","modelUsage":{"main":{"inputTokens":0}}});
-        assert_eq!(run_total(&zero), Some(Tokens::default()));
+        assert_eq!(run_total(&zero, tokens), usage(0, 5, 0, 0));
+    }
+
+    #[test]
+    fn partial_updates_preserve_known_counts_and_price() {
+        let mut parser = Claude::default();
+        let first = json!({"type":"assistant","message":{"id":"m","usage":{
+            "input_tokens":4,"output_tokens":5,"cache_read_input_tokens":12}}});
+        parser.feed(&first);
+        let update = json!({"type":"assistant","message":{"id":"m","usage":{"output_tokens":7}}});
+        assert_eq!(
+            parser.feed(&update),
+            [Event::Usage { tokens: usage(4, 7, 12, 0), cost_usd: None }]
+        );
+
+        let result = json!({"type":"result","modelUsage":{"main":{"outputTokens":9}},
+            "usage":{"input_tokens":6},"total_cost_usd":0.25});
+        let expected = Event::Usage { tokens: usage(6, 9, 12, 0), cost_usd: Some(0.25) };
+        assert_eq!(parser.feed(&result), std::slice::from_ref(&expected));
+        assert_eq!(parser.feed(&json!({"type":"result","is_error":true})), [expected]);
     }
 
     #[test]

@@ -178,7 +178,7 @@ fn time_limit_error(stopped: Status, limit: Option<Duration>) -> Option<String> 
 struct Cli {
     child: Child,
     parser: Box<dyn Parser>,
-    warning: Option<String>,
+    baseline_warning: Option<String>,
     run_over: PipeWriter,
 }
 
@@ -198,7 +198,7 @@ fn start_cli(spec: &mut RunSpec, program: &Path, control: &Sender<Msg>) -> io::R
     let mut child =
         process::spawn(program.as_os_str(), &args, spec.cwd.as_deref(), spec.lineage.as_ref())?;
     match watch(&mut child, stdin_text, control) {
-        Ok(run_over) => Ok(Cli { child, parser, warning, run_over }),
+        Ok(run_over) => Ok(Cli { child, parser, baseline_warning: warning, run_over }),
         Err(err) => {
             // The exit watcher starts last, so we still own the unreaped process group.
             if let Err(cleanup) =
@@ -336,7 +336,7 @@ struct Driver {
     tokens: Tokens,
     cost_usd: Option<f64>,
     diagnostics: String,
-    warning: Option<String>,
+    baseline_warning: Option<String>,
     /// Closes when the driver ends, which releases the pipe workers.
     run_over: PipeWriter,
 }
@@ -365,7 +365,7 @@ impl Driver {
             tokens: Tokens::default(),
             cost_usd: None,
             diagnostics: String::new(),
-            warning: cli.warning,
+            baseline_warning: cli.baseline_warning,
             run_over: cli.run_over,
         }
     }
@@ -379,12 +379,20 @@ impl Driver {
         }
         let exit = self.child.wait();
         self.drain_output();
-        match self.parser.late_usage(self.session.as_deref()) {
-            Ok(Some(tokens)) => self.publish(Event::Usage { tokens, cost_usd: None }),
-            Ok(None) => {}
-            Err(problem) => self.warning = Some(problem),
+        let late = self.parser.late_usage(self.session.as_deref());
+        if let Ok(Some(tokens)) = &late {
+            self.publish(Event::Usage { tokens: *tokens, cost_usd: None });
         }
-        let done = self.finish(stopped, exit);
+        let mut done = self.finish(stopped, exit);
+        if let Err(problem) = late {
+            // Agora recognizes cumulative Codex counts by the suffix of the baseline warning.
+            done.warning = Some(match done.warning {
+                Some(baseline) if done.tokens != Tokens::default() => {
+                    format!("{problem}. {baseline}")
+                }
+                _ => problem,
+            });
+        }
         drop(self.run_over);
         let _ = self.events.send(Event::Done(done));
     }
@@ -486,6 +494,13 @@ impl Driver {
             Event::Usage { tokens, cost_usd } => {
                 self.tokens = *tokens;
                 self.cost_usd = *cost_usd;
+                // Only done carries the R7 warning. If it is lost, Agora treats the last
+                // usage as per-run, so never stream session-wide counters on their own.
+                if self.baseline_warning.is_some() {
+                    debug_assert_eq!(self.engine, Engine::Codex);
+                    debug_assert!(cost_usd.is_none());
+                    return;
+                }
             }
             Event::Tool { .. } | Event::Done(_) => {}
         }
@@ -531,7 +546,7 @@ impl Driver {
             seconds: self.started.elapsed().as_secs_f64(),
             session: self.session.clone(),
             error,
-            warning: self.warning.clone(),
+            warning: self.baseline_warning.clone(),
         }
     }
 
