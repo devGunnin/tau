@@ -2,11 +2,16 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// The only text Pneuma itself adds to a prompt, and only when a session starts.
-pub const PREAMBLE: &str = "You are running unattended: nobody can answer questions during this run. \
-Decide for yourself, do the work, and end with a short report of what you did and what is left open.";
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The only text Pneuma itself adds to a prompt, and only when a session starts.
+pub const PREAMBLE: &str = "Work unattended and finish with a short report.\n\
+Choose helpers with pneuma models and pneuma run [--detach] --engine E --model M --effort L 'task'.\n\
+Queue follow-ups with --detach --after ID,ID. Use pneuma peers, wait ID, cancel ID.\n\
+Use pneuma send ID|parent 'text' and check pneuma inbox [--wait] between steps.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Engine {
     ClaudeCode,
     Codex,
@@ -37,8 +42,18 @@ impl Engine {
     }
 }
 
-/// One run of one CLI. Only `engine` and `prompt` are required.
+/// Environment of a CLI launched on a Pneuma bus.
 #[derive(Debug, Clone)]
+pub struct Lineage {
+    pub bus: String,
+    pub id: String,
+    pub parent: Option<String>,
+    pub depth: u64,
+    pub max_depth: Option<u64>,
+}
+
+/// One run of one CLI. Only `engine` and `prompt` are required.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSpec {
     pub engine: Engine,
     pub prompt: String,
@@ -55,7 +70,10 @@ pub struct RunSpec {
     /// Caller text added to the system prompt (Claude Code) or put before the prompt (Codex).
     pub extra_system: Option<String>,
     /// The CLI binary to run instead of the one on `PATH`.
+    #[serde(skip)]
     pub program: Option<PathBuf>,
+    #[serde(skip)]
+    pub lineage: Option<Lineage>,
 }
 
 impl RunSpec {
@@ -70,10 +88,11 @@ impl RunSpec {
             time_limit: None,
             extra_system: None,
             program: None,
+            lineage: None,
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.prompt.trim().is_empty() {
             return Err(Error::Invalid("the prompt is empty".into()));
         }
@@ -109,7 +128,7 @@ impl RunSpec {
 /// A value that becomes a CLI argument must not read as a flag or carry control characters.
 fn check_flag_value(name: &str, value: Option<&str>) -> Result<(), Error> {
     let Some(value) = value else { return Ok(()) };
-    let reason = if value.is_empty() {
+    let reason = if value.trim().is_empty() {
         "is empty"
     } else if value.starts_with('-') {
         "starts with '-'"
@@ -188,6 +207,6 @@ mod tests {
         spec.extra_system = None;
         assert_eq!(spec.system_text(), None);
         // The shared contract allows ~150 tokens; a word is at most ~2 tokens of plain English.
-        assert!(PREAMBLE.split_whitespace().count() <= 50);
+        assert!(PREAMBLE.split_whitespace().count() <= 70);
     }
 }

@@ -16,8 +16,12 @@ use pneuma::{Event, Status, Tokens};
 /// `pneuma run` in a scratch directory, with the fake CLIs first on `PATH`.
 fn pneuma(test: &str, args: &[&str]) -> Command {
     let path = format!("{}:{}", fake_dir().display(), env::var("PATH").unwrap());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pneuma"));
-    command.arg("run").args(args).env("PATH", path).current_dir(scratch(test));
+    let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_pneuma"));
+    command
+        .args(["run", "--effort", "high"])
+        .args(args)
+        .env("PATH", path)
+        .current_dir(scratch(test));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }

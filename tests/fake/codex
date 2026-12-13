@@ -31,6 +31,22 @@ printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
 echo '{"type":"turn.started"}'
 
 case $mode in
+  tree-child)
+    env | grep '^PNEUMA_' > env.txt
+    pneuma send parent ping || exit 9
+    pneuma inbox --wait 5 > got.txt || exit 9
+    ;;
+  slow-child)
+    sleep 0.5
+    ;;
+  followup)
+    # Long enough that a root which does not wait is gone before the marker appears.
+    sleep 0.5
+    echo finished > followup.done
+    ;;
+esac
+
+case $mode in
   fail)
     echo '{"type":"error","message":"stream error, retrying"}'
     echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'

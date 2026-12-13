@@ -27,7 +27,8 @@ cargo install --path .
 ## CLI
 
 ```
-pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
+pneuma run --engine claude-code|codex --model M --effort X [--cwd D]
+           [--detach [--after ID,ID]]
            [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
 ```
 
@@ -35,7 +36,7 @@ pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
 | --- | --- |
 | `--engine` | `claude-code` or `codex`. Required. |
 | `--model` | Passed to the CLI as given. Required. |
-| `--effort` | Passed to the CLI as given. Left out, the CLI's own default applies. |
+| `--effort` | Required. Run `pneuma models` for example models and effort levels, available offline. |
 | `--cwd` | Where the agent works. Default: the current directory. |
 | `--resume` | The `session` of an earlier `done` line, to continue that conversation. |
 | `--time-limit` | Seconds (decimals allowed) after which the run is stopped, login check included. Default: none. |
@@ -44,16 +45,59 @@ pneuma run --engine claude-code|codex --model M [--effort X] [--cwd D]
 
 Flags also take `--flag=value`. After `--`, a prompt may start with dashes.
 
+### Helpers and messages
+
+From either engine's shell, pick a helper and give it a task. Pneuma adds its binary directory to the engine's `PATH`.
+
+```sh
+id=$(pneuma run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
+pneuma send "$id" "Focus on empty input"
+pneuma run --detach --after "$id" --engine claude-code --model sonnet --effort medium "Review the changes"
+pneuma wait "$id"
+```
+
+Use `pneuma peers` to find runs and `pneuma send parent "update"` to reply. `pneuma inbox`
+consumes unread JSON lines. `inbox --wait [SECS]` and `wait ID... [--timeout SECS]` wait
+indefinitely unless given seconds. An expired inbox wait prints nothing. An expired run
+wait exits nonzero and leaves the runs alone. Parents receive completion messages.
+Claude Code also checks the inbox after tool calls. Codex can check it between steps.
+
+`--detach` prints the id immediately. `--after` takes comma-separated ids. Work stays
+`pending` until all those engines succeed, or becomes `blocked` if any fails.
+`pneuma cancel ID` stops the run and its descendants. Foreground runs and `wait` report
+the final `done` record once the subtree finishes, including queued work.
+A detached root without a bus starts in its own session and prints its output log path to stderr.
+
+### Shared bus
+
+A root starts an in-process server for its tree. Engines inherit `PNEUMA_BUS`,
+`PNEUMA_RUN`, `PNEUMA_DEPTH` (root 0) and, for helpers, `PNEUMA_PARENT`. Set
+`PNEUMA_NAME` to name the next run or `PNEUMA_MAX_DEPTH` to opt into a depth limit.
+A name can be reused after its engine finishes. Unread messages carry over, and `peers` and `wait` use the latest run with that name.
+
+To share a bus across shells or inspect detached roots, start `pneuma serve [--state FILE]`
+and export its printed URL as `PNEUMA_BUS` in the clients. The default address is
+`127.0.0.1:0`. With `--listen HOST:PORT` use a trusted network or tunnel. **Anyone with
+the URL can run unsandboxed jobs on the server host**, using its login and the requested
+absolute working directory. Keep the URL and state file private. HTTP is unencrypted.
+The optional JSONL journal stores prompts, results and messages. Restart with the same
+file to restore unread messages, runs and pending work. Interrupted engines count as
+failed, so their dependents block. Use the new URL after a restart.
+
+HTTP clients send the URL fragment as `Authorization: Bearer TOKEN`. `GET /events`
+streams changes as JSON lines. `GET /peers` lists runs. JSON POSTs to `/run`, `/send`,
+`/inbox`, `/wait` and `/cancel` back the corresponding commands.
+
 ### Output
 
-One JSON object per line on stdout. The last line is always `done`.
+Foreground runs print one JSON object per line on stdout, ending with `done`.
 
 ```json
 {"type":"session","id":"f2664d8f-111b-4561-9fb0-be11d8ff0a3a"}
 {"type":"tool","name":"Bash","summary":"echo hi"}
 {"type":"text","text":"done"}
 {"type":"usage","input":4,"output":80,"cache_read":39759,"cache_write":16069,"cost_usd":0.00365179}
-{"type":"done","status":"ok","final_text":"done","tokens":{"input":4,"output":80,"cache_read":39759,"cache_write":16069},"cost_usd":0.00365179,"seconds":4.57,"session":"f2664d8f-111b-4561-9fb0-be11d8ff0a3a"}
+{"type":"done","id":"review","parent":null,"engine":"claude-code","model":"sonnet","effort":"high","children":[],"total_tokens":55912,"total_cost_usd":0.00365179,"status":"ok","final_text":"done","tokens":{"input":4,"output":80,"cache_read":39759,"cache_write":16069},"cost_usd":0.00365179,"seconds":4.57,"session":"f2664d8f-111b-4561-9fb0-be11d8ff0a3a"}
 ```
 
 | Line | Fields |
@@ -73,7 +117,7 @@ One JSON object per line on stdout. The last line is always `done`.
 | `timed_out` | 124 | `--time-limit` passed and Pneuma stopped the run. |
 | `cancelled` | 130 | Pneuma received SIGINT, SIGTERM or SIGHUP and stopped the run. |
 
-A bad command line exits 2 with a message on stderr and prints no JSON.
+A bad run command line exits 2 with a message on stderr and prints no JSON.
 
 `timed_out` and `cancelled` say that Pneuma stopped the process. `final_text`, `tokens` and
 `session` still hold what the run produced up to then, so a stopped run can be resumed.
@@ -82,7 +126,10 @@ A bad command line exits 2 with a message on stderr and prints no JSON.
 
 - `tokens` holds `input`, `output`, `cache_read` and `cache_write`. The four are disjoint:
   `input` excludes cached tokens, and their sum is the run's total.
-- Counts cover this run only, also for a resumed session.
+- `tokens` and `cost_usd` cover this run only, also for a resumed session.
+- The CLI includes `id`, `parent`, `engine`, `model`, `effort` and direct `children` ids.
+  `total_tokens` sums all four counts across this run and descendants. `total_cost_usd`
+  sums reported costs only and is null when none are known.
 - `cost_usd` is the figure Claude Code reports (its list-price equivalent, not a charge on a
   subscription). It is `null` for Codex, which reports none, and for a Claude Code run that
   was stopped before its result.
@@ -95,15 +142,16 @@ A bad command line exits 2 with a message on stderr and prints no JSON.
 
 ### Stopping
 
-SIGINT, SIGTERM or SIGHUP to `pneuma`, or the time limit, stops the whole process tree: the
-agent CLI runs in its own process group, which gets SIGTERM, then SIGKILL after 3 seconds.
+SIGINT, SIGTERM or SIGHUP to a foreground run, or its optional time limit, stops the
+run tree. Each engine has its own process group so cancelling a helper spares its
+siblings. Pneuma sends each affected group SIGTERM, then SIGKILL after 3 seconds.
 During the login check, the status command's process group gets SIGKILL immediately.
 `done` is still printed, also when the signal comes before the CLI was started: while the
 prompt is read or the login is checked. A process that moved itself to another group or
 session escapes.
 
-When the CLI exits by itself, Pneuma signals nothing: what the agent left running in the
-background keeps running. If stdout is closed while a run is going, the run is cancelled.
+Unmanaged background processes can outlive a clean engine exit. Closing stdout during
+a run cancels it when Pneuma next writes.
 
 ## What Pneuma adds to a run
 
@@ -111,31 +159,27 @@ The CLIs are started like this, with the prompt on stdin:
 
 ```
 claude -p --output-format stream-json --verbose --dangerously-skip-permissions
-       [--model=M] [--effort=X] [--resume=S] [--append-system-prompt=TEXT]
+       --disallowedTools Task,Agent --settings=HOOKS --model=M --effort=X
+       [--resume=S] [--append-system-prompt=TEXT]
 codex exec [resume] --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
-       -c model_provider="openai" [-m M] [-c model_reasoning_effort="X"] [SESSION] -
+       -c model_provider="openai" -c features.multi_agent=false -c features.multi_agent_v2=false
+       -m M -c model_reasoning_effort="X" [SESSION] -
 ```
 
 Permissions and the sandbox are bypassed. Pneuma does not sandbox: choose `--cwd`, the
 user and the machine with that in mind.
 
-The only text of its own that Pneuma sends is this, once, when a session starts:
-
-> You are running unattended: nobody can answer questions during this run. Decide for
-> yourself, do the work, and end with a short report of what you did and what is left open.
-
-That is 32 words. Measured once per engine as the difference in input tokens of a one-turn
-run with and without it: 37 tokens on Codex, 57 on Claude Code. A resumed session gets no
-text from Pneuma. `--extra-system` text follows the preamble: in the system prompt for
-Claude Code, in front of the prompt for Codex, which has no flag for it.
+Native subagents are disabled so both engines use the same explicit helper choices.
+A new session gets a four-line preamble about working unattended, helpers and messages.
+`--extra-system` follows it in the system prompt for Claude Code or before the task for
+Codex. A resumed session skips the preamble.
 
 The CLIs' own configuration (CLAUDE.md, AGENTS.md, hooks, MCP servers, plugins) applies
 as it would in a terminal. Pneuma does not touch it.
 
 ## Library
 
-The same thing from Rust. Each run is one CLI process and a few threads; start as many as
-you need.
+The Rust library runs individual engines. The command line adds the shared bus and tree accounting.
 
 ```rust
 use pneuma::{Engine, Event, RunSpec};
@@ -165,7 +209,7 @@ for event in run {
 | `Event` | `Session`, `Text`, `Tool`, `Usage`, `Done`: the JSON lines above, via serde. |
 | `Done` | `status`, `final_text`, `tokens`, `cost_usd`, `seconds`, `session`, `error`, `warning`. |
 | `Error` | `Invalid` (the spec cannot be run) or `Refused` (the host process ignores SIGCHLD). Nothing was started. |
-| `PREAMBLE` | The text quoted above. |
+| `PREAMBLE` | The four-line prompt added to a new session. |
 
 ## Limits
 
@@ -175,7 +219,8 @@ for event in run {
 - A program using the library must not ignore SIGCHLD: Pneuma has to wait for the CLI to
   keep hold of its process group. The `pneuma` binary resets it for itself.
 - Claude Code finds a session to resume only from the directory it was started in.
-- If `pneuma` itself is killed with SIGKILL, the CLI it started keeps running.
+- SIGKILL bypasses cleanup. Linux also signals engines when their host dies, but
+  subprocesses can survive an abrupt kill.
 - A background process the agent leaves holding the CLI's output open delays `done` by up
   to 2 seconds after a clean exit.
 
