@@ -47,7 +47,7 @@ Flags also take `--flag=value`. After `--`, a prompt may start with dashes.
 
 ### Helpers and messages
 
-From either engine's shell, pick a helper and give it a task. Keep `pneuma` on `PATH`.
+From either engine's shell, pick a helper and give it a task. Pneuma adds its binary directory to the engine's `PATH`.
 
 ```sh
 id=$(pneuma run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
@@ -66,12 +66,14 @@ Claude Code also checks the inbox after tool calls. Codex can check it between s
 `pending` until all those engines succeed, or becomes `blocked` if any fails.
 `pneuma cancel ID` stops the run and its descendants. Foreground runs and `wait` report
 the final `done` record once the subtree finishes, including queued work.
+A detached root without a bus starts in its own session and prints its output log path to stderr.
 
 ### Shared bus
 
 A root starts an in-process server for its tree. Engines inherit `PNEUMA_BUS`,
 `PNEUMA_RUN`, `PNEUMA_DEPTH` (root 0) and, for helpers, `PNEUMA_PARENT`. Set
 `PNEUMA_NAME` to name the next run or `PNEUMA_MAX_DEPTH` to opt into a depth limit.
+A name can be reused after its engine finishes. Unread messages carry over, and `peers` and `wait` use the latest run with that name.
 
 To share a bus across shells or inspect detached roots, start `pneuma serve [--state FILE]`
 and export its printed URL as `PNEUMA_BUS` in the clients. The default address is

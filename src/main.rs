@@ -4,14 +4,17 @@ mod ledger;
 mod server;
 
 use std::env;
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{self, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use client::Client;
+use client::{Client, RUN_KEY_HEADER};
 use ledger::Job;
 use pneuma::{Done, Engine, Event, RunSpec, Status, Tokens};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -78,8 +81,9 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
     }
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| e.to_string())?;
     let bus = server::start(listen, state)?;
+    debug_assert!(bus.url.starts_with("http://") && bus.url.contains("/#"));
     println!("{}", bus.url);
-    signals.forever().next();
+    signals.forever().next().expect("the signal iterator stays open");
     bus.shutdown()?;
     Ok(ExitCode::SUCCESS)
 }
@@ -94,7 +98,7 @@ fn random_id() -> Result<String, String> {
 
 enum Stage {
     Preparing,
-    Running(Client, String),
+    Running(Client, String, Option<usize>),
     Over,
 }
 
@@ -104,54 +108,86 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
     let stage = Arc::new(Mutex::new(Stage::Preparing));
     let watched = stage.clone();
     thread::spawn(move || stop_on_signal(signals, &watched, started));
-    let job = match parse_run(args).and_then(|opts| opts.job()) {
-        Ok(job) => job,
+    let (job, detach, stdin_prompt) = match parse_run(args).and_then(|opts| {
+        let (detach, stdin_prompt) = (opts.detach, opts.stdin_prompt);
+        Ok((opts.job()?, detach, stdin_prompt))
+    }) {
+        Ok(run) => run,
         Err(err) => return Ok(usage_error(&err)),
     };
     let mut current = stage.lock().unwrap();
-    let address = match env::var("PNEUMA_BUS") {
-        Ok(url) => url,
-        Err(env::VarError::NotPresent) if job.detach => return detach_root(args, &job),
-        Err(env::VarError::NotPresent) => server::start("127.0.0.1:0", None)?.url,
-        Err(e) => return Err(e.to_string()),
+    let address = match (env::var("PNEUMA_BUS"), detach) {
+        (Ok(url), _) => url,
+        (Err(env::VarError::NotPresent), Some(index)) => {
+            return detach_root(args, &job, index, stdin_prompt);
+        }
+        (Err(env::VarError::NotPresent), None) => server::start("127.0.0.1:0", None)?.url,
+        (Err(e), _) => return Err(e.to_string()),
     };
     let client = Client::new(&address)?;
     let request = serde_json::to_value(&job).map_err(|e| format!("invalid run: {e}"))?;
-    let body = client.request("run", request)?;
+    let response = client.request("run", request)?;
     if job.detach {
         println!("{}", job.id);
         return Ok(ExitCode::SUCCESS);
     }
-    *current = Stage::Running(client.clone(), job.id.clone());
+    let key = response
+        .headers()
+        .get(RUN_KEY_HEADER)
+        .map(|value| {
+            value.to_str().ok().and_then(|value| value.parse().ok()).ok_or("invalid bus run key")
+        })
+        .transpose()?;
+    *current = Stage::Running(client.clone(), job.id.clone(), key);
     drop(current);
-    let result = report(body, &client, &job.id);
+    let result = report(response.into_body(), &client, &job.id, key);
     *stage.lock().unwrap() = Stage::Over;
     result
 }
 
-fn detach_root(args: &[String], job: &Job) -> Result<ExitCode, String> {
+fn detach_root(
+    args: &[String],
+    job: &Job,
+    detach: usize,
+    stdin_prompt: bool,
+) -> Result<ExitCode, String> {
+    assert!(job.detach);
+    assert_eq!(args.get(detach).map(String::as_str), Some("--detach"));
     if !job.after.is_empty() {
         return Err("--after needs a bus with existing dependencies".into());
     }
-    let mut flags = args.to_vec();
-    let detach = flags.iter().position(|arg| arg == "--detach").expect("parsed --detach");
-    flags.remove(detach);
-    let mut child = Command::new(env::current_exe().map_err(|e| e.to_string())?)
+    let log = env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join(env::temp_dir())
+        .join(format!("pneuma-{}.log", random_id()?));
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&log)
+        .map_err(|e| format!("open detached log {}: {e}", log.display()))?;
+    let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+    command
         .arg("run")
-        .args(&flags)
+        .args(&args[..detach])
+        .args(&args[detach + 1..])
         .env("PNEUMA_NAME", &job.id)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    if flags.iter().any(|arg| arg == "-") {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(job.spec.prompt.as_bytes())
-            .map_err(|e| e.to_string())?;
+        .stdin(if stdin_prompt { Stdio::piped() } else { Stdio::null() })
+        .stdout(output.try_clone().map_err(|e| e.to_string())?)
+        .stderr(output);
+    // setsid is async-signal-safe and runs before the new binary starts.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    eprintln!("pneuma: detached log {}", log.display());
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(job.spec.prompt.as_bytes()).map_err(|e| e.to_string())?;
     }
     println!("{}", job.id);
     Ok(ExitCode::SUCCESS)
@@ -160,8 +196,8 @@ fn detach_root(args: &[String], job: &Job) -> Result<ExitCode, String> {
 fn stop_on_signal(mut signals: Signals, stage: &Mutex<Stage>, started: Instant) {
     for _ in signals.forever() {
         match &*stage.lock().unwrap() {
-            Stage::Running(client, id) => {
-                if let Err(e) = client.cancel(id) {
+            Stage::Running(client, id, run) => {
+                if let Err(e) = client.cancel(id, *run) {
                     eprintln!("pneuma: {e}");
                 }
             }
@@ -174,7 +210,12 @@ fn stop_on_signal(mut signals: Signals, stage: &Mutex<Stage>, started: Instant) 
     }
 }
 
-fn report(body: ureq::Body, client: &Client, id: &str) -> Result<ExitCode, String> {
+fn report(
+    body: ureq::Body,
+    client: &Client,
+    id: &str,
+    run: Option<usize>,
+) -> Result<ExitCode, String> {
     let mut stdout = io::stdout().lock();
     let mut reader_gone = false;
     for line in BufReader::new(body.into_reader()).lines() {
@@ -182,7 +223,7 @@ fn report(body: ureq::Body, client: &Client, id: &str) -> Result<ExitCode, Strin
         let event: Event = serde_json::from_str(&line).map_err(|e| format!("run event: {e}"))?;
         if !reader_gone && writeln!(stdout, "{line}").is_err() {
             reader_gone = true;
-            client.cancel(id)?;
+            client.cancel(id, run)?;
         }
         if let Event::Done(done) = event {
             return Ok(if reader_gone { ExitCode::FAILURE } else { exit_code(done.status) });
@@ -194,7 +235,8 @@ fn report(body: ureq::Body, client: &Client, id: &str) -> Result<ExitCode, Strin
 #[derive(Debug)]
 struct Options {
     spec: RunSpec,
-    detach: bool,
+    detach: Option<usize>,
+    stdin_prompt: bool,
     after: Vec<String>,
 }
 
@@ -222,7 +264,7 @@ impl Options {
             depth,
             max_depth: number("PNEUMA_MAX_DEPTH")?,
             after: self.after,
-            detach: self.detach,
+            detach: self.detach.is_some(),
             spec: self.spec,
         };
         job.validate()?;
@@ -237,14 +279,14 @@ fn usage_error(message: &str) -> ExitCode {
 
 /// Reads the arguments after `run`. Flags take their value as `--flag V` or `--flag=V`.
 fn parse_run(args: &[String]) -> Result<Options, String> {
-    let mut detach = false;
+    let mut detach = None;
     let mut after = vec![];
     let mut engine = None;
     let mut prompt = None;
     let mut spec = RunSpec::new(Engine::ClaudeCode, "");
     let mut flags_ended = false;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
+    let mut rest = args.iter().enumerate();
+    while let Some((index, arg)) = rest.next() {
         if flags_ended || !arg.starts_with("--") {
             if prompt.replace(arg.clone()).is_some() {
                 return Err("more than one PROMPT; quote it as a single argument".into());
@@ -256,16 +298,16 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
             continue;
         }
         if arg == "--detach" {
-            if detach {
+            if detach.replace(index).is_some() {
                 return Err("duplicate --detach".into());
             }
-            detach = true;
             continue;
         }
         let (flag, value) = match arg.split_once('=') {
             Some((flag, value)) => (flag, value.to_string()),
             None => {
-                (arg.as_str(), rest.next().ok_or_else(|| format!("{arg} needs a value"))?.clone())
+                let (_, value) = rest.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                (arg.as_str(), value.clone())
             }
         };
         match flag {
@@ -286,11 +328,10 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
     spec.engine = engine.ok_or("--engine is required")?;
     spec.model.as_ref().ok_or("--model is required")?;
     spec.effort.as_ref().ok_or("--effort is required")?;
-    spec.prompt = match prompt.ok_or("PROMPT is required")? {
-        dash if dash == "-" => read_stdin()?,
-        text => text,
-    };
-    Ok(Options { spec, detach, after })
+    let prompt = prompt.ok_or("PROMPT is required")?;
+    let stdin_prompt = prompt == "-";
+    spec.prompt = if stdin_prompt { read_stdin()? } else { prompt };
+    Ok(Options { spec, detach, stdin_prompt, after })
 }
 
 fn parse_seconds(value: &str) -> Result<Duration, String> {

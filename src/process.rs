@@ -1,6 +1,7 @@
 //! The few process calls std lacks: signalling a whole group, waiting without reaping,
 //! and waiting for a pipe without committing to a blocking read.
 
+use std::env;
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::RawFd;
@@ -59,6 +60,12 @@ pub(crate) fn spawn(
 ) -> io::Result<Child> {
     let mut command = command(program, cwd);
     if let Some(run) = lineage {
+        let executable = env::current_exe()?;
+        let bin = executable.parent().expect("an executable path has a directory");
+        let path = env::var_os("PATH");
+        let paths =
+            std::iter::once(bin.to_path_buf()).chain(path.iter().flat_map(env::split_paths));
+        command.env("PATH", env::join_paths(paths).map_err(io::Error::other)?);
         command
             .env_remove("PNEUMA_NAME")
             .env_remove("PNEUMA_PARENT")

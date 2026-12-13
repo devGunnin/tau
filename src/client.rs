@@ -3,7 +3,10 @@ use std::io::BufReader;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use ureq::http::Response;
 use ureq::{Agent, Body};
+
+pub const RUN_KEY_HEADER: &str = "pneuma-run-key";
 
 #[derive(Clone)]
 pub struct Client {
@@ -26,7 +29,7 @@ impl Client {
         Ok(Self { agent: config.into(), url: url.into(), token: token.into() })
     }
 
-    pub fn request(&self, route: &str, data: Value) -> Result<Body, String> {
+    pub fn request(&self, route: &str, data: Value) -> Result<Response<Body>, String> {
         let url = format!("{}/{route}", self.url);
         let auth = format!("Bearer {}", self.token);
         let response = if data.is_null() {
@@ -40,16 +43,15 @@ impl Client {
         }
         .map_err(|e| format!("bus {route}: {e}"))?;
         let status = response.status();
-        let mut body = response.into_body();
         if !status.is_success() {
-            let error = body.read_to_string().map_err(|e| e.to_string())?;
+            let error = response.into_body().read_to_string().map_err(|e| e.to_string())?;
             return Err(format!("bus {route}: {status} {error}"));
         }
-        Ok(body)
+        Ok(response)
     }
 
-    pub fn cancel(&self, id: &str) -> Result<(), String> {
-        self.request("cancel", json!({"id":id}))?;
+    pub fn cancel(&self, id: &str, run: Option<usize>) -> Result<(), String> {
+        self.request("cancel", json!({"id":id,"run":run}))?;
         Ok(())
     }
 }
@@ -58,11 +60,13 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
     let address = env::var("PNEUMA_BUS").map_err(|_| "PNEUMA_BUS is not set")?;
     let client = Client::new(&address)?;
     let current = || env::var("PNEUMA_RUN").map_err(|_| "PNEUMA_RUN is not set");
-    let (cmd, rest) = (args[0].as_str(), &args[1..]);
+    let (cmd, rest) = args.split_first().expect("the caller dispatches a bus command");
+    let cmd = cmd.as_str();
+    debug_assert!(matches!(cmd, "peers" | "cancel" | "send" | "inbox" | "wait"));
     let data = match cmd {
         "peers" if rest.is_empty() => Value::Null,
         "cancel" if rest.len() == 1 => {
-            client.cancel(&rest[0])?;
+            client.cancel(&rest[0], None)?;
             return Ok(ExitCode::SUCCESS);
         }
         "send" if rest.len() == 2 => {
@@ -87,7 +91,7 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
         "wait" => wait_args(rest)?,
         _ => return Err(format!("invalid {cmd} arguments")),
     };
-    let body = client.request(cmd, data)?;
+    let body = client.request(cmd, data)?.into_body();
     let items: Vec<Value> =
         serde_json::from_reader(BufReader::new(body.into_reader())).map_err(|e| e.to_string())?;
     if rest == ["--hook"] && cmd == "inbox" {
@@ -128,5 +132,7 @@ fn wait_args(rest: &[String]) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("wait needs at least one id".into());
     }
+    debug_assert!(ids.iter().all(|id| id.as_str() != "--timeout"));
+    debug_assert!(timeout.is_none_or(|seconds| seconds.is_finite() && seconds >= 0.));
     Ok(json!({"ids":ids,"timeout":timeout}))
 }

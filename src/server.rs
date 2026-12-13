@@ -2,7 +2,7 @@
 use std::convert::Infallible;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
-use crate::ledger::{Change, Entry, Job, Ledger, Message, now};
+use crate::client::RUN_KEY_HEADER;
+use crate::ledger::{Change, Job, Ledger, Message, now};
 use crate::{random_id, unstarted};
 
 #[derive(Clone)]
@@ -87,16 +88,17 @@ fn stream(rx: mpsc::Receiver<String>) -> Response {
 
 async fn events(State(bus): State<Bus>) -> Response {
     let (tx, rx) = mpsc::channel(128);
-    bus.ledger.lock().unwrap().streams.push(tx);
+    bus.lock().streams.push(tx);
     stream(rx)
 }
 
 async fn peers(State(bus): State<Bus>) -> Json<Vec<Value>> {
-    Json(bus.ledger.lock().unwrap().runs.values().map(Entry::peer).collect())
+    Json(bus.lock().peers().collect())
 }
 
 async fn send(State(bus): State<Bus>, Json(message): Json<Message>) -> Reply {
-    let mut ledger = bus.ledger.lock().unwrap();
+    let mut ledger = bus.lock();
+    ledger.key(&message.to).map_err(bad)?;
     ledger.commit(Change::Send { message }).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -107,10 +109,15 @@ struct Target {
     timeout: Option<f64>,
 }
 
-async fn cancel(State(bus): State<Bus>, Json(target): Json<Target>) -> Reply {
-    let mut ledger = bus.ledger.lock().unwrap();
-    ledger.get(&target.id).map_err(bad)?;
-    ledger.commit(Change::Cancel { id: target.id }).map_err(bad)?;
+#[derive(Deserialize)]
+struct CancelTarget {
+    id: String,
+    run: Option<usize>,
+}
+
+async fn cancel(State(bus): State<Bus>, Json(target): Json<CancelTarget>) -> Reply {
+    let mut ledger = bus.lock();
+    ledger.cancel(target.id, target.run).map_err(bad)?;
     bus.schedule(&mut ledger, None).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -118,6 +125,7 @@ async fn cancel(State(bus): State<Bus>, Json(target): Json<Target>) -> Reply {
 async fn inbox(State(bus): State<Bus>, Json(target): Json<Target>) -> Reply {
     match bus
         .until(target.timeout, |ledger| {
+            ledger.key(&target.id)?;
             let Some(messages) = ledger.inboxes.get(&target.id) else {
                 return Ok(None);
             };
@@ -142,7 +150,7 @@ async fn wait(State(bus): State<Bus>, Json(request): Json<Wait>) -> Reply {
     bus.until(request.timeout, |ledger| {
         let mut records = Vec::new();
         for id in &request.ids {
-            if let Some(record) = ledger.get(id)?.record() {
+            if let Some(record) = ledger.record(ledger.key(id)?) {
                 records.push(record);
             }
         }
@@ -154,19 +162,21 @@ async fn wait(State(bus): State<Bus>, Json(request): Json<Wait>) -> Reply {
 async fn register(State(bus): State<Bus>, Json(job): Json<Job>) -> Reply {
     let id = job.id.clone();
     let detach = job.detach;
-    let mut ledger = bus.ledger.lock().unwrap();
-    ledger.register(job).map_err(bad)?;
+    let mut ledger = bus.lock();
+    let key = ledger.register(job).map_err(bad)?;
+    debug_assert_eq!(ledger.runs[key].job.id, id);
+    debug_assert_eq!(ledger.ready.last(), Some(&key));
     if detach {
         bus.schedule(&mut ledger, None).map_err(bad)?;
         return Ok(Json(id).into_response());
     }
     let (tx, rx) = mpsc::channel(64);
-    bus.schedule(&mut ledger, Some((&id, tx.clone()))).map_err(bad)?;
+    bus.schedule(&mut ledger, Some((key, tx.clone()))).map_err(bad)?;
     let mut changes = ledger.changed.subscribe();
     drop(ledger);
     tokio::spawn(async move {
         loop {
-            let result = bus.ledger.lock().unwrap().runs[&id].record();
+            let result = bus.lock().record(key);
             if let Some(record) = result {
                 // The client may have gone away since the engine stopped.
                 let _ = tx.send(format!("{record}\n")).await;
@@ -175,21 +185,27 @@ async fn register(State(bus): State<Bus>, Json(job): Json<Job>) -> Reply {
             tokio::select! {
                 changed = changes.changed() => changed.expect("bus owns the sender"),
                 _ = tx.closed() => {
-                    if let Err((_,e)) = cancel(State(bus),Json(Target{id, timeout:None})).await { fatal(e); }
+                    if let Err((_, e)) = cancel(State(bus), Json(CancelTarget { id, run: Some(key) })).await {
+                        fatal(e);
+                    }
                     break;
                 }
             }
         }
     });
-    Ok(stream(rx))
+    Ok(([(RUN_KEY_HEADER, key.to_string())], stream(rx)).into_response())
 }
 
 impl Bus {
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn shutdown(&self) -> Result<(), String> {
         let mut changes = {
-            let mut ledger = self.ledger.lock().unwrap();
+            let mut ledger = self.lock();
             ledger.stopping = true;
-            for cancel in ledger.runs.values().filter_map(|r| r.cancel.as_ref()) {
+            for cancel in ledger.runs.iter().filter_map(|r| r.cancel.as_ref()) {
                 cancel.cancel();
             }
             ledger.changed.subscribe()
@@ -197,7 +213,7 @@ impl Bus {
         let runtime =
             tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
         runtime.block_on(async {
-            while self.ledger.lock().unwrap().runs.values().any(|r| r.cancel.is_some()) {
+            while self.lock().runs.iter().any(|r| r.cancel.is_some()) {
                 changes.changed().await.expect("bus still owns the sender");
             }
         });
@@ -209,10 +225,11 @@ impl Bus {
         seconds: Option<f64>,
         mut check: impl FnMut(&mut Ledger) -> Result<Option<Value>, String>,
     ) -> Reply {
-        let mut changes = self.ledger.lock().unwrap().changed.subscribe();
+        let mut changes = self.lock().changed.subscribe();
         let waiting = async {
             loop {
-                if let Some(result) = check(&mut self.ledger.lock().unwrap()).map_err(bad)? {
+                if let Some(result) = check(&mut self.lock()).map_err(bad)? {
+                    debug_assert!(result.is_array(), "wait and inbox return lists");
                     return Ok(Json(result).into_response());
                 }
                 changes.changed().await.expect("bus owns the sender");
@@ -222,16 +239,17 @@ impl Bus {
             return waiting.await;
         };
         let duration = Duration::try_from_secs_f64(seconds).map_err(|e| bad(e.to_string()))?;
+        debug_assert!(seconds.is_finite() && seconds >= 0.);
         tokio::time::timeout(duration, waiting)
             .await
             .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "wait timed out".into()))?
     }
 
     fn resume(&self) -> Result<(), String> {
-        let mut ledger = self.ledger.lock().unwrap();
+        let mut ledger = self.lock();
         let lost: Vec<_> = ledger
             .runs
-            .values()
+            .iter()
             .filter(|r| r.started && r.done.is_none())
             .map(|r| r.job.id.clone())
             .collect();
@@ -246,16 +264,18 @@ impl Bus {
         self.schedule(&mut ledger, None)
     }
 
-    fn schedule(&self, ledger: &mut Ledger, output: Option<(&str, Output)>) -> Result<(), String> {
+    fn schedule(&self, ledger: &mut Ledger, output: Option<(usize, Output)>) -> Result<(), String> {
         if ledger.stopping {
             return Ok(());
         }
-        while let Some(id) = ledger.ready.pop() {
-            let run = &ledger.runs[&id];
+        while let Some(key) = ledger.ready.pop() {
+            let run = &ledger.runs[key];
             if run.started || run.done.is_some() {
                 continue;
             }
-            let dependencies = || run.job.after.iter().map(|key| &ledger.runs[key].done);
+            let id = run.job.id.clone();
+            debug_assert_eq!(ledger.key(&id), Ok(key));
+            let dependencies = || run.dependencies.iter().map(|&dep| &ledger.runs[dep].done);
             let failed = dependencies().flatten().any(|d| d.status != Status::Ok);
             if run.cancelled || failed {
                 let done = if run.cancelled {
@@ -270,7 +290,6 @@ impl Bus {
                 continue;
             }
             let job = &run.job;
-            debug_assert_eq!(job.id, id);
             debug_assert!(!run.cancelled && run.cancel.is_none());
             let mut spec = job.spec.clone();
             spec.lineage = Some(Lineage {
@@ -283,11 +302,13 @@ impl Bus {
             ledger.commit(Change::Started { id: id.clone() })?;
             match pneuma::start(spec) {
                 Ok(engine) => {
-                    ledger.runs.get_mut(&id).unwrap().cancel = Some(engine.canceller());
-                    let tx =
-                        output.as_ref().filter(|(key, _)| *key == id).map(|(_, tx)| tx.clone());
+                    ledger.runs[key].cancel = Some(engine.canceller());
+                    let tx = output
+                        .as_ref()
+                        .filter(|(target, _)| *target == key)
+                        .map(|(_, tx)| tx.clone());
                     let bus = self.clone();
-                    tokio::task::spawn_blocking(move || bus.drive(id, engine, tx));
+                    tokio::task::spawn_blocking(move || bus.drive(key, id, engine, tx));
                 }
                 Err(err) => {
                     let done = unstarted(Status::Failed, Some(err.to_string()), Instant::now());
@@ -298,7 +319,7 @@ impl Bus {
         Ok(())
     }
 
-    fn drive(&self, id: String, mut run: Run, output: Option<Output>) {
+    fn drive(&self, key: usize, id: String, mut run: Run, output: Option<Output>) {
         if let Some(tx) = output {
             for event in run.by_ref() {
                 if matches!(event, Event::Done(_)) {
@@ -312,14 +333,15 @@ impl Bus {
             }
         }
         let mut done = run.wait();
-        let mut ledger = self.ledger.lock().unwrap();
-        assert!(ledger.runs[&id].started);
-        assert!(ledger.runs[&id].cancel.is_some());
+        let mut ledger = self.lock();
+        assert_eq!(ledger.key(&id), Ok(key));
+        assert!(ledger.runs[key].started);
+        assert!(ledger.runs[key].cancel.is_some());
         if done.status == Status::TimedOut {
-            if let Err(e) = ledger.commit(Change::Cancel { id: id.clone() }) {
+            if let Err(e) = ledger.commit(Change::Cancel { id: id.clone(), run: None }) {
                 fatal(e);
             }
-        } else if ledger.runs[&id].cancelled {
+        } else if ledger.runs[key].cancelled {
             done.status = Status::Cancelled;
         }
         if let Err(e) = ledger
@@ -334,4 +356,26 @@ impl Bus {
 fn fatal(message: String) -> ! {
     eprintln!("pneuma: bus failed: {message}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_use_the_ledger_after_a_lock_holder_panics() {
+        let ledger = Arc::new(Mutex::new(Ledger::open(None).unwrap()));
+        let bus = Bus { url: "http://127.0.0.1:0/#test".into(), ledger: ledger.clone() };
+        let result = std::thread::spawn(move || {
+            let _guard = ledger.lock().unwrap();
+            panic!("test panic while holding ledger");
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(bus.ledger.is_poisoned());
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(runtime.block_on(peers(State(bus.clone()))).0.is_empty());
+        bus.shutdown().unwrap();
+        assert!(bus.lock().stopping);
+    }
 }

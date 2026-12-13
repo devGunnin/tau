@@ -14,8 +14,7 @@ use serde_json::{Value, json};
 
 /// Runs a claude-code root named `boss` to its own exit and returns its done line.
 fn run_root(dir: &Path, prompt: &str, envs: &[(&str, &str)]) -> Value {
-    let bin = Path::new(env!("CARGO_BIN_EXE_pneuma")).parent().unwrap();
-    let path = format!("{}:{}:{}", fake_dir().display(), bin.display(), env::var("PATH").unwrap());
+    let path = format!("{}:/usr/bin:/bin", fake_dir().display());
     let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_pneuma"));
     command.args([
         "run",
@@ -113,7 +112,7 @@ fn assert_claude_hook_settings(dir: &Path) {
 }
 
 #[test]
-fn a_root_and_its_child_of_the_other_engine_exchange_messages_and_totals() {
+fn absolute_launch_without_pneuma_on_path_supports_helpers_hooks_and_totals() {
     let dir = scratch("tree-exchange");
     let done = run_root(&dir, "tree-root", &[]);
     let child = read(&dir.join("child.id")).trim().to_string();

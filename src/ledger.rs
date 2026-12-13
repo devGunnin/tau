@@ -61,12 +61,28 @@ pub fn now() -> f64 {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
-    Register { job: Box<Job> },
-    Started { id: String },
-    Finished { id: String, done: Done, ts: f64 },
-    Cancel { id: String },
-    Send { message: Message },
-    Consume { id: String },
+    Register {
+        job: Box<Job>,
+    },
+    Started {
+        id: String,
+    },
+    Finished {
+        id: String,
+        done: Done,
+        ts: f64,
+    },
+    Cancel {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<usize>,
+    },
+    Send {
+        message: Message,
+    },
+    Consume {
+        id: String,
+    },
 }
 
 pub struct Entry {
@@ -75,8 +91,10 @@ pub struct Entry {
     pub cancelled: bool,
     pub cancel: Option<Canceller>,
     pub done: Option<Done>,
-    children: Vec<String>,
-    dependents: Vec<String>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    pub dependencies: Vec<usize>,
+    dependents: Vec<usize>,
     open: usize,
     total_tokens: u64,
     total_cost: Option<f64>,
@@ -95,7 +113,7 @@ impl Entry {
                "task":spec.prompt.lines().next(), "after":self.job.after})
     }
 
-    pub fn record(&self) -> Option<Value> {
+    fn record(&self, runs: &[Entry]) -> Option<Value> {
         debug_assert!(self.done.is_none() || self.cancel.is_none());
         if self.open != 0 {
             return None;
@@ -108,7 +126,8 @@ impl Entry {
         record["model"] = json!(self.job.spec.model);
         record["effort"] = json!(self.job.spec.effort);
         record["type"] = json!("done");
-        record["children"] = json!(self.children);
+        let children: Vec<_> = self.children.iter().map(|&key| &runs[key].job.id).collect();
+        record["children"] = json!(children);
         record["total_tokens"] = json!(self.total_tokens);
         record["total_cost_usd"] = json!(self.total_cost);
         Some(record)
@@ -116,19 +135,53 @@ impl Entry {
 }
 
 pub struct Ledger {
-    pub runs: HashMap<String, Entry>,
+    // Registration order gives each run a key that stays stable across replay.
+    pub runs: Vec<Entry>,
+    latest: HashMap<String, usize>,
     pub inboxes: HashMap<String, Vec<Message>>,
-    pub ready: Vec<String>,
+    pub ready: Vec<usize>,
     pub changed: watch::Sender<()>,
     pub stopping: bool,
     pub streams: Vec<mpsc::Sender<String>>,
-    journal: Option<File>,
+    journal: Option<Journal>,
+}
+
+struct Journal {
+    file: File,
+    offset: u64,
+}
+
+impl Journal {
+    fn append(
+        &mut self,
+        line: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        assert!(line.ends_with(b"\n"));
+        debug_assert!(!line[..line.len() - 1].contains(&b'\n'));
+        let len = self.file.metadata()?.len();
+        if len < self.offset {
+            return Err(io::Error::other("journal was shortened"));
+        }
+        if len > self.offset {
+            self.file.set_len(self.offset)?;
+        }
+        if let Err(error) = write(&mut self.file, line) {
+            if let Err(rollback) = self.file.set_len(self.offset) {
+                return Err(io::Error::other(format!("{error}; truncating state: {rollback}")));
+            }
+            return Err(error);
+        }
+        self.offset += line.len() as u64;
+        Ok(())
+    }
 }
 
 impl Ledger {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let mut ledger = Self {
-            runs: HashMap::new(),
+            runs: Vec::new(),
+            latest: HashMap::new(),
             inboxes: HashMap::new(),
             ready: Vec::new(),
             changed: watch::channel(()).0,
@@ -143,23 +196,31 @@ impl Ledger {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let mut reader = BufReader::new(&file);
-            let mut line = String::new();
-            while reader.read_line(&mut line)? != 0 {
-                if !line.ends_with('\n') {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "incomplete journal entry",
-                    ));
-                }
-                ledger
-                    .replay(serde_json::from_str(&line)?)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                line.clear();
-            }
-            ledger.journal = Some(file);
+            let offset = ledger.read_journal(&file, path)?;
+            ledger.journal = Some(Journal { file, offset });
         }
         Ok(ledger)
+    }
+
+    fn read_journal(&mut self, file: &File, path: &Path) -> io::Result<u64> {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut offset = 0;
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if !line.ends_with(b"\n") {
+                file.set_len(offset)?;
+                eprintln!(
+                    "pneuma: warning: dropped incomplete journal entry in {}",
+                    path.display()
+                );
+                break;
+            }
+            self.replay(serde_json::from_slice(&line)?)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            offset += line.len() as u64;
+            line.clear();
+        }
+        Ok(offset)
     }
 
     fn replay(&mut self, change: Change) -> Result<(), String> {
@@ -171,8 +232,8 @@ impl Ledger {
             Change::Finished { id, .. } if self.get(id)?.done.is_some() => {
                 return Err(format!("duplicate result for {id}"));
             }
-            Change::Cancel { id } => {
-                self.get(id)?;
+            Change::Cancel { id, run } => {
+                self.cancel_key(id, *run)?;
             }
             _ => {}
         }
@@ -180,21 +241,43 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn get(&self, id: &str) -> Result<&Entry, String> {
-        self.runs.get(id).ok_or_else(|| format!("unknown run {id}"))
+    pub fn key(&self, id: &str) -> Result<usize, String> {
+        self.latest.get(id).copied().ok_or_else(|| format!("unknown run {id}"))
     }
 
-    pub fn register(&mut self, job: Job) -> Result<(), String> {
+    pub fn get(&self, id: &str) -> Result<&Entry, String> {
+        Ok(&self.runs[self.key(id)?])
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = Value> + '_ {
+        self.latest.values().map(|&key| self.runs[key].peer())
+    }
+
+    pub fn record(&self, key: usize) -> Option<Value> {
+        self.runs[key].record(&self.runs)
+    }
+
+    pub fn cancel(&mut self, id: String, run: Option<usize>) -> Result<(), String> {
+        let key = self.cancel_key(&id, run)?;
+        let run = (self.key(&id) != Ok(key)).then_some(key);
+        self.commit(Change::Cancel { id, run })
+    }
+
+    pub fn register(&mut self, job: Job) -> Result<usize, String> {
         if self.stopping {
             return Err("server stopping".into());
         }
         job.validate()?;
         self.check_links(&job)?;
-        self.commit(Change::Register { job: Box::new(job) })
+        let key = self.runs.len();
+        self.commit(Change::Register { job: Box::new(job) })?;
+        debug_assert_eq!(self.runs.len(), key + 1);
+        debug_assert_eq!(self.key(&self.runs[key].job.id), Ok(key));
+        Ok(key)
     }
 
     fn check_links(&self, job: &Job) -> Result<(), String> {
-        if self.runs.contains_key(&job.id) {
+        if self.latest.get(&job.id).is_some_and(|&key| self.runs[key].done.is_none()) {
             return Err(format!("duplicate run id {}", job.id));
         }
         if let Some(parent) = &job.parent {
@@ -212,8 +295,10 @@ impl Ledger {
     pub fn commit(&mut self, change: Change) -> Result<(), String> {
         if self.journal.is_some() || !self.streams.is_empty() {
             let line = serde_json::to_string(&change).expect("a change serializes") + "\n";
-            if let Some(file) = &mut self.journal {
-                file.write_all(line.as_bytes()).map_err(|e| format!("writing state: {e}"))?;
+            if let Some(journal) = &mut self.journal {
+                journal
+                    .append(line.as_bytes(), Write::write_all)
+                    .map_err(|e| format!("writing state: {e}"))?;
             }
             self.streams.retain(|tx| tx.try_send(line.clone()).is_ok());
         }
@@ -222,8 +307,12 @@ impl Ledger {
         Ok(())
     }
 
-    fn entry(&mut self, id: &str) -> &mut Entry {
-        self.runs.get_mut(id).expect("registered before use")
+    fn cancel_key(&self, id: &str, run: Option<usize>) -> Result<usize, String> {
+        match run {
+            Some(key) if self.runs.get(key).is_some_and(|entry| entry.job.id == id) => Ok(key),
+            Some(key) => Err(format!("unknown generation {key} of run {id}")),
+            None => self.key(id),
+        }
     }
 
     fn apply(&mut self, change: Change) {
@@ -232,7 +321,8 @@ impl Ledger {
                 self.insert(*job);
             }
             Change::Started { id } => {
-                let run = self.entry(&id);
+                let key = self.key(&id).expect("registered before start");
+                let run = &mut self.runs[key];
                 assert!(!run.started && run.done.is_none());
                 run.started = true;
                 let spec = &mut run.job.spec;
@@ -240,10 +330,10 @@ impl Ledger {
                 spec.extra_system = None;
             }
             Change::Finished { id, done, ts } => self.finish(id, done, ts),
-            Change::Cancel { id } => {
-                let mut stack = vec![id];
+            Change::Cancel { id, run } => {
+                let mut stack = vec![self.cancel_key(&id, run).expect("registered before cancel")];
                 while let Some(key) = stack.pop() {
-                    let run = self.entry(&key);
+                    let run = &mut self.runs[key];
                     if run.open == 0 {
                         continue;
                     }
@@ -271,25 +361,26 @@ impl Ledger {
     }
 
     fn finish(&mut self, id: String, done: Done, ts: f64) {
-        assert!(self.runs[&id].done.is_none());
-        let mut ancestor = Some(id.clone());
+        let key = self.key(&id).expect("registered before finish");
+        assert!(self.runs[key].done.is_none());
+        let mut ancestor = Some(key);
         while let Some(key) = ancestor {
-            let run = self.entry(&key);
+            let run = &mut self.runs[key];
             assert!(run.open > 0);
             run.open -= 1;
             run.total_tokens += done.tokens.total();
             if let Some(cost) = done.cost_usd {
                 *run.total_cost.get_or_insert(0.) += cost;
             }
-            ancestor = run.job.parent.clone();
+            ancestor = run.parent;
         }
-        if let Some(to) = self.runs[&id].job.parent.clone() {
+        if let Some(to) = self.runs[key].job.parent.clone() {
             let summary = done.error.as_ref().unwrap_or(&done.final_text);
             let status = json!(done.status);
             let text = format!("{id} finished ({}): {summary}", status.as_str().unwrap());
             self.deliver(Message { from: id.clone(), to, ts, text });
         }
-        let run = self.entry(&id);
+        let run = &mut self.runs[key];
         run.cancel = None;
         assert!(run.done.replace(done).is_none());
         let dependents = std::mem::take(&mut run.dependents);
@@ -297,24 +388,31 @@ impl Ledger {
     }
 
     fn insert(&mut self, job: Job) {
-        let id = job.id.clone();
-        if let Some(parent) = &job.parent {
-            self.entry(parent).children.push(id.clone());
+        let key = self.runs.len();
+        let parent = job.parent.as_ref().map(|id| self.latest[id]);
+        if let Some(parent) = parent {
+            self.runs[parent].children.push(key);
         }
-        let mut ancestor = job.parent.clone();
+        let mut ancestor = parent;
         while let Some(key) = ancestor {
-            let run = self.entry(&key);
+            let run = &mut self.runs[key];
             run.open += 1;
-            ancestor = run.job.parent.clone();
+            ancestor = run.parent;
         }
-        for dep in &job.after {
-            let dependency = self.entry(dep);
+        let dependencies: Vec<_> = job.after.iter().map(|id| self.latest[id]).collect();
+        for &dep in &dependencies {
+            let dependency = &mut self.runs[dep];
             if dependency.done.is_none() {
-                dependency.dependents.push(id.clone());
+                dependency.dependents.push(key);
             }
+        }
+        if let Some(previous) = self.latest.insert(job.id.clone(), key) {
+            assert!(self.runs[previous].done.is_some());
         }
         let entry = Entry {
             job,
+            parent,
+            dependencies,
             started: false,
             cancelled: false,
             cancel: None,
@@ -325,8 +423,8 @@ impl Ledger {
             total_tokens: 0,
             total_cost: None,
         };
-        assert!(self.runs.insert(id.clone(), entry).is_none());
-        self.ready.push(id);
+        self.runs.push(entry);
+        self.ready.push(key);
     }
 }
 
@@ -351,6 +449,64 @@ mod tests {
         }
     }
 
+    fn journal_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pneuma-test-{}", crate::random_id().unwrap()))
+    }
+
+    #[test]
+    fn a_partial_append_rolls_back_and_can_be_retried() {
+        let path = journal_path();
+        let mut ledger = Ledger::open(Some(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        ledger.register(job("saved", None, 0)).unwrap();
+        let journal = ledger.journal.as_mut().unwrap();
+        let offset = journal.offset;
+        let err = journal.append(b"line\n", |file, line| {
+            file.write_all(&line[..3])?;
+            assert_eq!(file.metadata()?.len(), offset + 3);
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        });
+        assert_eq!(err.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(journal.file.metadata().unwrap().len(), offset);
+        assert_eq!(journal.offset, offset);
+        ledger.register(job("next", None, 0)).unwrap();
+        assert!(ledger.key("next").is_ok());
+        assert!(ledger.journal.unwrap().offset > offset);
+    }
+
+    #[test]
+    fn replay_preserves_old_generations_and_their_tree_links() {
+        let path = journal_path();
+        let mut ledger = Ledger::open(Some(&path)).unwrap();
+        let old = ledger.register(job("root", None, 0)).unwrap();
+        let mut child = job("leaf", Some("root"), 1);
+        child.after.push("root".into());
+        let leaf = ledger.register(child).unwrap();
+        let finish = |ledger: &mut Ledger, id: &str, count| {
+            let mut done = crate::unstarted(Status::Failed, None, Instant::now());
+            done.tokens.output = count;
+            ledger.commit(Change::Finished { id: id.into(), done, ts: now() }).unwrap();
+        };
+        finish(&mut ledger, "root", 2);
+        let new = ledger.register(job("root", None, 0)).unwrap();
+        ledger.cancel("root".into(), Some(old)).unwrap();
+        finish(&mut ledger, "leaf", 3);
+        finish(&mut ledger, "root", 7);
+        drop(ledger);
+        let ledger = Ledger::open(Some(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(ledger.key("root"), Ok(new));
+        assert_eq!(ledger.runs[leaf].parent, Some(old));
+        assert_eq!(ledger.runs[leaf].dependencies, [old]);
+        assert!(ledger.runs[leaf].cancelled);
+        assert!(!ledger.runs[new].cancelled);
+        assert_eq!(ledger.record(old).unwrap()["total_tokens"], 5);
+        assert_eq!(ledger.record(new).unwrap()["total_tokens"], 7);
+        assert_eq!(ledger.record(old).unwrap()["children"], json!(["leaf"]));
+        assert_eq!(ledger.record(new).unwrap()["children"], json!([]));
+        assert_eq!(ledger.inboxes["root"][0].from, "leaf");
+    }
+
     #[test]
     fn depth_is_opt_in_and_inclusive() {
         let mut run = job("deep", Some("parent"), 12);
@@ -373,18 +529,18 @@ mod tests {
         for (id, count, cost) in
             [("child", 3, None), ("root", 2, Some(0.25)), ("leaf", 5, Some(0.5))]
         {
-            assert!(ledger.runs["root"].record().is_none());
+            assert!(ledger.record(ledger.key("root").unwrap()).is_none());
             let mut done = crate::unstarted(Status::Failed, None, Instant::now());
             done.tokens.output = count;
             done.cost_usd = cost;
             ledger.commit(Change::Finished { id: id.into(), done, ts: now() }).unwrap();
         }
-        let record = ledger.runs["root"].record().unwrap();
+        let record = ledger.record(ledger.key("root").unwrap()).unwrap();
         assert_eq!(record["tokens"]["output"], 2);
         assert_eq!(record["children"], json!(["child"]));
         assert_eq!(record["total_tokens"], 10);
         assert_eq!(record["total_cost_usd"], 0.75);
-        assert_eq!(ledger.runs["child"].record().unwrap()["total_tokens"], 8);
+        assert_eq!(ledger.record(ledger.key("child").unwrap()).unwrap()["total_tokens"], 8);
         assert_eq!(ledger.inboxes["child"][0].from, "leaf");
     }
 }
