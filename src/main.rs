@@ -105,14 +105,23 @@ enum Stage {
 fn run_command(args: &[String]) -> Result<ExitCode, String> {
     let started = Instant::now();
     let signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| e.to_string())?;
+    let opts = match parse_run(args) {
+        Ok(opts) => opts,
+        Err(err) => return Ok(usage_error(&err)),
+    };
+    let (detach, stdin_prompt) = (opts.detach, opts.stdin_prompt);
     let stage = Arc::new(Mutex::new(Stage::Preparing));
     let watched = stage.clone();
-    thread::spawn(move || stop_on_signal(signals, &watched, started));
-    let (job, detach, stdin_prompt) = match parse_run(args).and_then(|opts| {
-        let (detach, stdin_prompt) = (opts.detach, opts.stdin_prompt);
-        Ok((opts.job()?, detach, stdin_prompt))
-    }) {
-        Ok(run) => run,
+    let watcher = thread::Builder::new().spawn(move || stop_on_signal(signals, &watched, started));
+    if let Err(err) = watcher {
+        let reason = format!("start signal watcher: {err}");
+        if detach.is_some() {
+            return Err(reason);
+        }
+        return Ok(finish(&unstarted(Status::Failed, Some(reason), started)));
+    }
+    let job = match opts.job() {
+        Ok(job) => job,
         Err(err) => return Ok(usage_error(&err)),
     };
     let mut current = stage.lock().unwrap();
@@ -121,7 +130,10 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         (Err(env::VarError::NotPresent), Some(index)) => {
             return detach_root(args, &job, index, stdin_prompt);
         }
-        (Err(env::VarError::NotPresent), None) => server::start("127.0.0.1:0", None)?.url,
+        (Err(env::VarError::NotPresent), None) => match server::start("127.0.0.1:0", None) {
+            Ok(server) => server.url,
+            Err(err) => return Ok(finish(&unstarted(Status::Failed, Some(err), started))),
+        },
         (Err(e), _) => return Err(e.to_string()),
     };
     let client = Client::new(&address)?;
@@ -246,6 +258,9 @@ fn number(key: &str) -> Result<Option<u64>, String> {
 
 impl Options {
     fn job(mut self) -> Result<Job, String> {
+        if self.stdin_prompt {
+            self.spec.prompt = read_stdin()?;
+        }
         let parent = env::var("PNEUMA_RUN").ok();
         let depth = if parent.is_some() {
             number("PNEUMA_DEPTH")?.unwrap_or(0).checked_add(1).ok_or("depth overflow")?
@@ -330,7 +345,7 @@ fn parse_run(args: &[String]) -> Result<Options, String> {
     spec.effort.as_ref().ok_or("--effort is required")?;
     let prompt = prompt.ok_or("PROMPT is required")?;
     let stdin_prompt = prompt == "-";
-    spec.prompt = if stdin_prompt { read_stdin()? } else { prompt };
+    spec.prompt = prompt;
     Ok(Options { spec, detach, stdin_prompt, after })
 }
 
