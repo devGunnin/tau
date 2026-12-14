@@ -51,6 +51,20 @@ fn cleanup_failure_survives_login_stop_engine_stop_and_parser_failure() {
 }
 
 #[test]
+fn a_cleanup_failure_after_a_successful_run_is_a_warning() {
+    let dir = common::scratch("supervisor-cleanup-warning");
+    let mut spec = RunSpec::new(Engine::ClaudeCode, "test");
+    spec.cwd = Some(dir);
+    spec.program = Some("cleanup-warning".into());
+    let done = start_reaping(spec, &common::fake_dir().join("supervisor")).unwrap().wait();
+    assert_eq!(done.status, Status::Ok, "{done:?}");
+    assert_eq!(done.final_text, "done");
+    assert_eq!(done.error, None);
+    let warning = done.warning.expect("the cleanup failure stays visible");
+    assert!(warning.contains("permission denied killing child 4242"), "{warning}");
+}
+
+#[test]
 fn failed_exec_preserves_the_os_error() {
     let dir = common::scratch("supervisor-exec");
     let denied = dir.join("non-executable");

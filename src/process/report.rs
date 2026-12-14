@@ -10,13 +10,20 @@ use super::set_nonblocking;
 
 pub(super) const ERROR_BYTES: usize = 4096; // Linux PIPE_BUF: the supervisor writes at most one atomic message.
 
-pub(super) fn check_supervisor(errors: &mut PipeReader, exit: ExitStatus) -> io::Result<()> {
+/// Returns a cleanup warning when the supervisor confirmed the CLI's status but not its cleanup.
+pub(super) fn check_supervisor(
+    errors: &mut PipeReader,
+    exit: ExitStatus,
+) -> io::Result<Option<String>> {
     let mut buf = [0; ERROR_BYTES + 1];
     let report = read_supervisor_report(errors, &mut buf)?;
     match report {
         // An early stop can arrive before the supervisor installs its handlers.
-        "" if matches!(exit.signal(), Some(libc::SIGUSR1 | libc::SIGTERM)) => Ok(()),
-        "\0" if exit.code().is_some() => Ok(()),
+        "" if matches!(exit.signal(), Some(libc::SIGUSR1 | libc::SIGTERM)) => Ok(None),
+        "\0" if exit.code().is_some() => Ok(None),
+        detail if exit.code().is_some() && detail.starts_with('\0') => {
+            Ok(Some(format!("CLI supervisor: {}", &detail[1..])))
+        }
         "" | "\0" => Err(io::Error::other(format!(
             "CLI supervisor ended with {exit} without confirming cleanup"
         ))),
@@ -86,8 +93,10 @@ mod tests {
             check_supervisor(&mut read, ExitStatus::from_raw(code << 8))
         };
         assert!(check(125, b"").unwrap_err().to_string().contains("without confirming cleanup"));
-        assert!(check(125, b"\0").is_ok());
-        assert!(check(127, b"\0").is_ok());
+        assert_eq!(check(125, b"\0").unwrap(), None);
+        assert_eq!(check(127, b"\0").unwrap(), None);
+        let warning = check(0, b"\0cleanup failed").unwrap().unwrap();
+        assert_eq!(warning, "CLI supervisor: cleanup failed");
         assert!(check(125, b"cleanup failed").unwrap_err().to_string().contains("cleanup failed"));
         assert!(check(0, b"cleanup failed").unwrap_err().to_string().contains("unexpected"));
         assert!(check(125, &[0xff]).unwrap_err().to_string().contains("UTF-8"));
