@@ -7,7 +7,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pneuma::{Engine, RunSpec};
+use tau::{Engine, RunSpec};
 
 pub fn fake_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake")
@@ -74,7 +74,7 @@ pub fn wait_until(mut condition: impl FnMut() -> bool) {
 pub fn isolated_cli(binary: &str) -> Command {
     let mut command = Command::new(binary);
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("PNEUMA_") {
+        if key.to_string_lossy().starts_with("TAU_") {
             command.env_remove(key);
         }
     }

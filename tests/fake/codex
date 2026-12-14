@@ -51,9 +51,9 @@ case $mode in
     exec cat replay.jsonl
     ;;
   tree-child)
-    env | grep '^PNEUMA_' > env.txt
-    pneuma send parent ping || exit 9
-    pneuma inbox --wait 5 > got.txt || exit 9
+    env | grep '^TAU_' > env.txt
+    tau send parent ping || exit 9
+    tau inbox --wait 5 > got.txt || exit 9
     ;;
   slow-child)
     sleep 0.5

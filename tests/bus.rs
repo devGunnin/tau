@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_pneuma");
+const BIN: &str = env!("CARGO_BIN_EXE_tau");
 
 struct Server {
     process: Child,
@@ -87,7 +87,7 @@ impl Server {
 
     fn client(&self, dir: &Path, args: &[&str]) -> Command {
         let mut cmd = command(dir);
-        cmd.env("PNEUMA_BUS", &self.url).args(args);
+        cmd.env("TAU_BUS", &self.url).args(args);
         cmd
     }
     fn call(&self, dir: &Path, args: &[&str]) -> String {
@@ -98,7 +98,7 @@ impl Server {
             dir,
             &["run", "--detach", "--engine", "claude-code", "--model", "m", "--effort", "high"],
         );
-        cmd.env("PNEUMA_NAME", id).args(extra).arg(prompt);
+        cmd.env("TAU_NAME", id).args(extra).arg(prompt);
         cmd
     }
     /// Starts `prompt` on `engine` in the subdirectory `id`, which it creates.
@@ -106,8 +106,7 @@ impl Server {
     fn run_on(&self, dir: &Path, id: &str, engine: &str, prompt: &str) {
         fs::create_dir(dir.join(id)).unwrap();
         let args = ["run", "--detach", "--engine", engine, "--model", "m", "--effort", "high"];
-        let child =
-            self.client(dir, &args).env("PNEUMA_NAME", id).args(["--cwd", id, prompt]).spawn();
+        let child = self.client(dir, &args).env("TAU_NAME", id).args(["--cwd", id, prompt]).spawn();
         assert_eq!(success(child.unwrap()).trim(), id);
     }
     fn run(&self, dir: &Path, id: &str, extra: &[&str], prompt: &str) {
@@ -129,8 +128,8 @@ fn unknown_recipients_and_inbox_wait_fail_immediately() {
     {
         let out = output(
             bus.client(&dir, args)
-                .env("PNEUMA_RUN", "missing")
-                .env("PNEUMA_PARENT", "missing")
+                .env("TAU_RUN", "missing")
+                .env("TAU_PARENT", "missing")
                 .spawn()
                 .unwrap(),
         );
@@ -182,7 +181,7 @@ fn a_name_can_reopen_with_unread_messages_after_its_live_run_finishes() {
 
     success(
         bus.client(&dir, &["send", "orchestrator", "unread"])
-            .env("PNEUMA_RUN", "sender")
+            .env("TAU_RUN", "sender")
             .spawn()
             .unwrap(),
     );
@@ -198,7 +197,7 @@ fn a_name_can_reopen_with_unread_messages_after_its_live_run_finishes() {
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0]["task"], "second");
     let inbox =
-        success(bus.client(&dir, &["inbox"]).env("PNEUMA_RUN", "orchestrator").spawn().unwrap());
+        success(bus.client(&dir, &["inbox"]).env("TAU_RUN", "orchestrator").spawn().unwrap());
     assert_eq!(values(&inbox)[0]["text"], "unread");
 }
 
@@ -221,7 +220,7 @@ fn detached_root_uses_a_new_session_and_keeps_its_result_in_a_private_log() {
             "-",
         ])
         .env("TMPDIR", &dir)
-        .env("PNEUMA_NAME", "detached-root")
+        .env("TAU_NAME", "detached-root")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -230,7 +229,7 @@ fn detached_root_uses_a_new_session_and_keeps_its_result_in_a_private_log() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"detached-root\n");
     let stderr = String::from_utf8(out.stderr).unwrap();
-    let log = Path::new(stderr.trim().strip_prefix("pneuma: detached log ").unwrap());
+    let log = Path::new(stderr.trim().strip_prefix("tau: detached log ").unwrap());
     assert_eq!(fs::metadata(log).unwrap().permissions().mode() & 0o777, 0o600);
     let status_pid = common::recorded_pid(&dir, "status.pid");
     let session = unsafe { libc::getsid(status_pid.try_into().unwrap()) };
@@ -273,7 +272,7 @@ fn auth_stream_inbox_wakeup_consume_once_and_replay() {
     let done = bus.call(&dir, &["wait", "one"]);
     assert_eq!(values(&done)[0]["status"], "ok");
     let inbox =
-        |s: &Server, args: &[&str]| s.client(&dir, args).env("PNEUMA_RUN", "one").spawn().unwrap();
+        |s: &Server, args: &[&str]| s.client(&dir, args).env("TAU_RUN", "one").spawn().unwrap();
     let mut listening = inbox(&bus, &["inbox", "--wait"]);
     thread::sleep(Duration::from_millis(60));
     assert!(listening.try_wait().unwrap().is_none());
@@ -314,14 +313,14 @@ fn dependencies_messages_and_wait_follow_engine_completion() {
     wait_until(|| dir.join("status.pid").exists());
     assert!(waiting.try_wait().unwrap().is_none());
     success(
-        bus.client(&dir, &["send", "second", "queued"]).env("PNEUMA_RUN", "first").spawn().unwrap(),
+        bus.client(&dir, &["send", "second", "queued"]).env("TAU_RUN", "first").spawn().unwrap(),
     );
     fs::write(dir.join("continue-login"), "").unwrap();
     let results = values(&success(waiting));
     assert_eq!(results[0]["status"], "ok");
     assert_eq!(results[1]["status"], "failed");
     assert_eq!(results[2]["status"], "blocked");
-    let unread = success(bus.client(&dir, &["inbox"]).env("PNEUMA_RUN", "second").spawn().unwrap());
+    let unread = success(bus.client(&dir, &["inbox"]).env("TAU_RUN", "second").spawn().unwrap());
     assert_eq!(values(&unread)[0]["text"], "queued");
     let changes = values(&fs::read_to_string(dir.join("ledger")).unwrap());
     let position = |id: &str, kind: &str| {
@@ -346,11 +345,11 @@ fn cancel_stops_running_and_pending_descendants() {
     let dir = scratch("bus-cancel");
     let bus = Server::start(&dir);
     bus.run(&dir, "root", &[], "tree");
-    let child = bus.submit(&dir, "child", &[], "hang").env("PNEUMA_RUN", "root").spawn().unwrap();
+    let child = bus.submit(&dir, "child", &[], "hang").env("TAU_RUN", "root").spawn().unwrap();
     assert_eq!(success(child), "child\n");
     let queued = bus
         .submit(&dir, "later", &["--after", "child"], "ok")
-        .env("PNEUMA_RUN", "child")
+        .env("TAU_RUN", "child")
         .spawn()
         .unwrap();
     assert_eq!(success(queued), "later\n");
@@ -360,7 +359,7 @@ fn cancel_stops_running_and_pending_descendants() {
     assert_eq!(lines.len(), 3);
     assert!(lines.iter().all(|v| v["status"] == "cancelled"), "{lines:?}");
     wait_until(|| !common::is_alive(pid));
-    let inbox = success(bus.client(&dir, &["inbox"]).env("PNEUMA_RUN", "child").spawn().unwrap());
+    let inbox = success(bus.client(&dir, &["inbox"]).env("TAU_RUN", "child").spawn().unwrap());
     assert_eq!(values(&inbox)[0]["from"], "later");
 }
 

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use ureq::http::Response;
 use ureq::{Agent, Body};
 
-pub const RUN_KEY_HEADER: &str = "pneuma-run-key";
+pub const RUN_KEY_HEADER: &str = "tau-run-key";
 
 #[derive(Clone)]
 pub struct Client {
@@ -21,7 +21,7 @@ impl Client {
         let (url, token) = address
             .split_once("/#")
             .filter(|(url, token)| url.starts_with("http://") && !token.is_empty())
-            .ok_or("expected PNEUMA_BUS from pneuma serve")?;
+            .ok_or("expected TAU_BUS from tau serve")?;
         let config = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -63,9 +63,9 @@ impl Client {
 }
 
 pub fn command(args: &[String]) -> Result<ExitCode, String> {
-    let address = env::var("PNEUMA_BUS").map_err(|_| "PNEUMA_BUS is not set")?;
+    let address = env::var("TAU_BUS").map_err(|_| "TAU_BUS is not set")?;
     let client = Client::new(&address)?;
-    let current = || env::var("PNEUMA_RUN").map_err(|_| "PNEUMA_RUN is not set");
+    let current = || env::var("TAU_RUN").map_err(|_| "TAU_RUN is not set");
     let (cmd, rest) = args.split_first().expect("the caller dispatches a bus command");
     let cmd = cmd.as_str();
     debug_assert!(matches!(cmd, "peers" | "cancel" | "send" | "inbox" | "wait"));
@@ -77,7 +77,7 @@ pub fn command(args: &[String]) -> Result<ExitCode, String> {
         }
         "send" if rest.len() == 2 => {
             let to = if rest[0] == "parent" {
-                env::var("PNEUMA_PARENT").map_err(|_| "no parent run")?
+                env::var("TAU_PARENT").map_err(|_| "no parent run")?
             } else {
                 rest[0].clone()
             };

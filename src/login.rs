@@ -1,4 +1,4 @@
-//! The check that a CLI is on its subscription login before Pneuma starts a run on it.
+//! The check that a CLI is on its subscription login before Tau starts a run on it.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -65,7 +65,7 @@ pub(crate) fn require_subscription(
     };
     let asked = format!("`{} {}`", engine.program(), args.join(" "));
     let refused = |problem: String| {
-        let rule = "Pneuma runs a CLI on its subscription login only";
+        let rule = "Tau runs a CLI on its subscription login only";
         Denied::Refused(format!("{asked} {problem}: {rule}"))
     };
     let report = match status_report(program, args, cwd, stopped)? {

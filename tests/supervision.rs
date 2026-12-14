@@ -6,7 +6,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pneuma::{Engine, RunSpec, Status, start_reaping};
+use tau::{Engine, RunSpec, Status, start_reaping};
 
 #[test]
 fn cleanup_failure_survives_login_stop_engine_stop_and_parser_failure() {
@@ -72,7 +72,7 @@ fn failed_exec_preserves_the_os_error() {
     for (program, errno) in [(denied, libc::EACCES), (dir.join("missing"), libc::ENOENT)] {
         let mut spec = RunSpec::new(Engine::Codex, "unused");
         spec.program = Some(program);
-        let run = start_reaping(spec, Path::new(env!("CARGO_BIN_EXE_pneuma"))).unwrap();
+        let run = start_reaping(spec, Path::new(env!("CARGO_BIN_EXE_tau"))).unwrap();
         let done = run.wait();
         assert_eq!(done.status, Status::Failed);
         let error = done.error.expect("failed exec must explain the error");

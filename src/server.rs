@@ -12,9 +12,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use pneuma::{Done, Event, Lineage, RunSpec, Status};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tau::{Done, Event, Lineage, RunSpec, Status};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
@@ -41,11 +41,11 @@ impl Server {
         self.bus.shutdown()?;
         self.bus.lock().streams.clear();
         self.stop.notify_one();
-        // Agora allows six seconds including the engine's three-second stop and two-second drain.
+        // Aeon allows six seconds including the engine's three-second stop and two-second drain.
         match self.drained.recv_timeout(Duration::from_millis(500)) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!("pneuma: closing outstanding HTTP requests at shutdown");
+                eprintln!("tau: closing outstanding HTTP requests at shutdown");
                 Ok(())
             }
             Err(err) => Err(format!("bus stopped while draining responses: {err}")),
@@ -410,13 +410,7 @@ impl Bus {
         Ok(())
     }
 
-    fn forward(
-        &self,
-        key: usize,
-        output: Output,
-        run: &mut pneuma::Run,
-        deadline: Option<Instant>,
-    ) {
+    fn forward(&self, key: usize, output: Output, run: &mut tau::Run, deadline: Option<Instant>) {
         for event in run.by_ref() {
             if matches!(event, Event::Done(_)) {
                 return;
@@ -488,9 +482,9 @@ impl Bus {
                 return unstarted(Status::Cancelled, None, Instant::now());
             }
             let started = if self.cleanup {
-                pneuma::start_reaping(spec, Path::new("/proc/self/exe"))
+                tau::start_reaping(spec, Path::new("/proc/self/exe"))
             } else {
-                pneuma::start(spec)
+                tau::start(spec)
             };
             match started {
                 Ok(run) => {
@@ -531,7 +525,7 @@ impl Bus {
 }
 
 fn fatal(message: String) -> ! {
-    eprintln!("pneuma: bus failed: {message}");
+    eprintln!("tau: bus failed: {message}");
     std::process::exit(1)
 }
 
@@ -600,11 +594,11 @@ mod tests {
         let (tail, pending) = oneshot::channel();
         let dir = std::env::temp_dir().join(random_id().unwrap());
         std::fs::create_dir(&dir).unwrap();
-        let mut spec = RunSpec::new(pneuma::Engine::ClaudeCode, "ok");
+        let mut spec = RunSpec::new(tau::Engine::ClaudeCode, "ok");
         spec.program = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake/claude"));
         spec.cwd = Some(dir.clone());
         let worker = tokio::task::spawn_blocking(move || {
-            let mut run = pneuma::start(spec).unwrap();
+            let mut run = tau::start(spec).unwrap();
             bus.forward(key, Output { tx, tail }, &mut run, Some(Instant::now()));
             run.wait()
         });

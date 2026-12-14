@@ -2,12 +2,12 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::Command;
 
-use pneuma::{Event, Status, Tokens};
+use tau::{Event, Status, Tokens};
 
-use super::{done, events, pneuma, scratch, scratch_path, send_signal};
+use super::{done, events, scratch, scratch_path, send_signal, tau};
 
 fn replay(test: &str, engine: &str, records: &[&str]) -> Command {
-    let cmd = pneuma(test, &["--engine", engine, "--model", "m", "replay"]);
+    let cmd = tau(test, &["--engine", engine, "--model", "m", "replay"]);
     fs::write(scratch_path(test).join("replay.jsonl"), records.join("\n")).unwrap();
     cmd
 }
@@ -52,7 +52,7 @@ fn claude_reports_and_live_usage_survive_later_results() {
 fn a_client_can_cancel_on_live_usage_between_claude_results() {
     let test = "cli-claude-live-guard";
     let args = ["--engine", "claude-code", "--model", "m", "--time-limit", "5", "replay-wait"];
-    let mut cmd = pneuma(test, &args);
+    let mut cmd = tau(test, &args);
     let records = [
         r#"{"type":"result","result":"Delivered","usage":{"output_tokens":10},"total_cost_usd":0.25}"#,
         r#"{"type":"assistant","message":{"id":"next","usage":{"output_tokens":3}}}"#,

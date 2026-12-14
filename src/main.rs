@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use client::{Client, RUN_KEY_HEADER};
 use ledger::Job;
-use pneuma::{Done, Engine, Event, RunSpec, Status, Tokens};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use tau::{Done, Engine, Event, RunSpec, Status, Tokens};
 
 const MODELS: &str = "\
 claude-code   claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5    low medium high xhigh max
@@ -28,12 +28,12 @@ codex         gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra              low medium 
 agy           gemini-4-neon, gemini-4-hydrogen, gemini-4-carbon      low medium high xhigh";
 
 const USAGE: &str = "\
-usage: pneuma run --engine claude-code|codex|agy --model M --effort L [--cwd D]
+usage: tau run --engine claude-code|codex|agy --model M --effort L [--cwd D]
                   [--resume SESSION] [--time-limit SECS] [--extra-system TEXT]
                   [--detach [--after ID,ID]] PROMPT
-       pneuma models | peers | send ID|parent TEXT | inbox [--wait [SECS]]
-       pneuma wait ID... [--timeout SECS] | cancel ID
-       pneuma serve [--listen HOST:PORT] [--state FILE] [--cleanup tree]
+       tau models | peers | send ID|parent TEXT | inbox [--wait [SECS]]
+       tau wait ID... [--timeout SECS] | cancel ID
+       tau serve [--listen HOST:PORT] [--state FILE] [--cleanup tree]
 
 PROMPT - reads stdin. Foreground runs stream JSON lines. --detach prints the id.";
 
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if command.as_deref() == Some(std::ffi::OsStr::new("__reap")) {
         return reaper::run(args).unwrap_or_else(|err| {
-            eprintln!("pneuma: supervising CLI: {err}");
+            eprintln!("tau: supervising CLI: {err}");
             ExitCode::from(125)
         });
     }
@@ -58,7 +58,7 @@ fn main() -> ExitCode {
     };
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("pneuma {}", env!("CARGO_PKG_VERSION"));
+            println!("tau {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         Some("--help" | "-h" | "help") => {
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
         _ => return usage_error("expected a command"),
     };
     result.unwrap_or_else(|err| {
-        eprintln!("pneuma: {err}");
+        eprintln!("tau: {err}");
         ExitCode::FAILURE
     })
 }
@@ -159,7 +159,7 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         Err(err) => return Ok(usage_error(&err)),
     };
     let mut current = stage.lock().unwrap();
-    let address = match (env::var("PNEUMA_BUS"), detach) {
+    let address = match (env::var("TAU_BUS"), detach) {
         (Ok(url), _) => url,
         (Err(env::VarError::NotPresent), Some(index)) => {
             return detach_root(args, &job, index, stdin_prompt);
@@ -205,7 +205,7 @@ fn detach_root(
     let log = env::current_dir()
         .map_err(|e| e.to_string())?
         .join(env::temp_dir())
-        .join(format!("pneuma-{}.log", random_id()?));
+        .join(format!("tau-{}.log", random_id()?));
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -217,7 +217,7 @@ fn detach_root(
         .arg("run")
         .args(&args[..detach])
         .args(&args[detach + 1..])
-        .env("PNEUMA_NAME", &job.id)
+        .env("TAU_NAME", &job.id)
         .stdin(if stdin_prompt { Stdio::piped() } else { Stdio::null() })
         .stdout(output.try_clone().map_err(|e| e.to_string())?)
         .stderr(output);
@@ -231,7 +231,7 @@ fn detach_root(
         });
     }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
-    eprintln!("pneuma: detached log {}", log.display());
+    eprintln!("tau: detached log {}", log.display());
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(job.spec.prompt.as_bytes()).map_err(|e| e.to_string())?;
     }
@@ -244,7 +244,7 @@ fn stop_on_signal(mut signals: Signals, stage: &Mutex<Stage>, started: Instant) 
         match &*stage.lock().unwrap() {
             Stage::Running(client, id, run) => {
                 if let Err(e) = client.cancel(id, *run) {
-                    eprintln!("pneuma: {e}");
+                    eprintln!("tau: {e}");
                 }
             }
             Stage::Over => {}
@@ -295,13 +295,13 @@ impl Options {
         if self.stdin_prompt {
             self.spec.prompt = read_stdin()?;
         }
-        let parent = env::var("PNEUMA_RUN").ok();
+        let parent = env::var("TAU_RUN").ok();
         let depth = if parent.is_some() {
-            number("PNEUMA_DEPTH")?.unwrap_or(0).checked_add(1).ok_or("depth overflow")?
+            number("TAU_DEPTH")?.unwrap_or(0).checked_add(1).ok_or("depth overflow")?
         } else {
             0
         };
-        let id = match env::var("PNEUMA_NAME") {
+        let id = match env::var("TAU_NAME") {
             Ok(name) => name,
             Err(_) => random_id()?,
         };
@@ -311,7 +311,7 @@ impl Options {
             id,
             parent,
             depth,
-            max_depth: number("PNEUMA_MAX_DEPTH")?,
+            max_depth: number("TAU_MAX_DEPTH")?,
             after: self.after,
             detach: self.detach.is_some(),
             spec: self.spec,
@@ -322,7 +322,7 @@ impl Options {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("pneuma: {message}\n\n{USAGE}\n{MODELS}");
+    eprintln!("tau: {message}\n\n{USAGE}\n{MODELS}");
     ExitCode::from(EXIT_USAGE)
 }
 

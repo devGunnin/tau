@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{fake_spec, is_alive, recorded, recorded_pid, send_signal, wait_until};
-use pneuma::{Engine, Error, Event, PREAMBLE, RunSpec, Status, Tokens};
+use tau::{Engine, Error, Event, PREAMBLE, RunSpec, Status, Tokens};
 
 const CLAUDE_SESSION: &str = "11111111-1111-4111-8111-111111111111";
 const CODEX_THREAD: &str = "22222222-2222-4222-8222-222222222222";
@@ -17,7 +17,7 @@ const AGY_CONVERSATION: &str = "33333333-3333-4333-8333-333333333333";
 #[test]
 fn claude_run_streams_events_and_captures_tokens_and_cost() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-ok", "ok alpha");
-    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+    let events: Vec<Event> = tau::start(spec.clone()).unwrap().collect();
 
     let total = Tokens { input: 4, output: 80, cache_read: 200, cache_write: 20 };
     assert_eq!(events[0], Event::Session { id: CLAUDE_SESSION.into() });
@@ -45,7 +45,7 @@ fn claude_resume_passes_the_session_and_adds_no_text_of_its_own() {
     spec.resume = Some("0a0a0a0a-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
     spec.model = Some("opus".into());
     spec.effort = Some("high".into());
-    let done = pneuma::run(spec.clone()).unwrap();
+    let done = tau::run(spec.clone()).unwrap();
 
     assert_eq!(done.status, Status::Ok);
     assert_eq!(done.session, spec.resume);
@@ -59,7 +59,7 @@ fn claude_resume_passes_the_session_and_adds_no_text_of_its_own() {
 fn codex_run_streams_events_and_captures_tokens() {
     let mut spec = fake_spec(Engine::Codex, "codex-ok", "ok beta");
     spec.extra_system = Some("Be terse.".into());
-    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+    let events: Vec<Event> = tau::start(spec.clone()).unwrap().collect();
 
     let total = Tokens { input: 3657, output: 45, cache_read: 26368, cache_write: 0 };
     let tool =
@@ -85,7 +85,7 @@ fn codex_run_streams_events_and_captures_tokens() {
 #[test]
 fn agy_run_streams_events_and_counts_only_this_runs_steps() {
     let spec = fake_spec(Engine::Agy, "agy-ok", "ok gamma");
-    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+    let events: Vec<Event> = tau::start(spec.clone()).unwrap().collect();
 
     let total = Tokens { input: 11812, output: 116, cache_read: 7776, cache_write: 0 };
     assert_eq!(events[0], Event::Session { id: AGY_CONVERSATION.into() });
@@ -107,7 +107,7 @@ fn agy_run_streams_events_and_counts_only_this_runs_steps() {
     resumed.resume = Some("0b0b0b0b-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
     resumed.model = Some("gemini-4-neon".into());
     resumed.effort = Some("high".into());
-    let done = pneuma::run(resumed.clone()).unwrap();
+    let done = tau::run(resumed.clone()).unwrap();
     assert_eq!((done.status, done.tokens), (Status::Ok, total));
     assert_eq!(done.session, resumed.resume);
     let args = recorded(&resumed, "args.txt");
@@ -118,16 +118,16 @@ fn agy_run_streams_events_and_counts_only_this_runs_steps() {
 
 #[test]
 fn engine_errors_end_the_run_failed_with_the_reason() {
-    let claude = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
+    let claude = tau::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
     assert_eq!(claude.status, Status::Failed);
     assert_eq!(claude.error.as_deref(), Some("Not logged in · Please run /login"));
     assert_eq!(claude.session.as_deref(), Some(CLAUDE_SESSION));
 
-    let codex = pneuma::run(fake_spec(Engine::Codex, "codex-fail", "fail")).unwrap();
+    let codex = tau::run(fake_spec(Engine::Codex, "codex-fail", "fail")).unwrap();
     assert_eq!(codex.status, Status::Failed);
     assert_eq!(codex.error.as_deref(), Some("usage limit reached"));
 
-    let agy = pneuma::run(fake_spec(Engine::Agy, "agy-fail", "fail")).unwrap();
+    let agy = tau::run(fake_spec(Engine::Agy, "agy-fail", "fail")).unwrap();
     assert_eq!(agy.status, Status::Failed);
     assert_eq!(agy.error.as_deref(), Some("quota exhausted"));
     assert_eq!(agy.session.as_deref(), Some(AGY_CONVERSATION));
@@ -135,12 +135,12 @@ fn engine_errors_end_the_run_failed_with_the_reason() {
 
 #[test]
 fn a_crash_or_a_silent_exit_is_failed_and_quotes_stderr() {
-    let crash = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-crash", "crash")).unwrap();
+    let crash = tau::run(fake_spec(Engine::ClaudeCode, "claude-crash", "crash")).unwrap();
     assert_eq!(crash.status, Status::Failed);
     let error = crash.error.unwrap();
     assert_eq!(error, "claude ended without a result (exit status: 3): boom: something broke");
 
-    let silent = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-silent", "silent")).unwrap();
+    let silent = tau::run(fake_spec(Engine::ClaudeCode, "claude-silent", "silent")).unwrap();
     assert_eq!(silent.status, Status::Failed);
     assert_eq!(silent.error.as_deref(), Some("claude ended without a result (exit status: 0)"));
     assert_eq!(silent.tokens, Tokens::default());
@@ -148,7 +148,7 @@ fn a_crash_or_a_silent_exit_is_failed_and_quotes_stderr() {
 
 #[test]
 fn unknown_and_non_json_output_is_skipped() {
-    let done = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-noise", "noise x")).unwrap();
+    let done = tau::run(fake_spec(Engine::ClaudeCode, "claude-noise", "noise x")).unwrap();
     assert_eq!(done.status, Status::Ok);
     assert_eq!(done.final_text, "reply: noise x");
     assert_eq!(done.error, None);
@@ -157,7 +157,7 @@ fn unknown_and_non_json_output_is_skipped() {
 #[test]
 fn a_prompt_larger_than_a_pipe_buffer_arrives_whole() {
     let prompt = format!("count {}", "x".repeat(300_000));
-    let done = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-big", &prompt)).unwrap();
+    let done = tau::run(fake_spec(Engine::ClaudeCode, "claude-big", &prompt)).unwrap();
     assert_eq!(done.status, Status::Ok);
     assert_eq!(done.final_text, prompt.len().to_string());
 }
@@ -192,7 +192,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"finished"}
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     spec.program = Some(program);
 
-    let done = pneuma::run(spec).unwrap();
+    let done = tau::run(spec).unwrap();
     assert_eq!((done.status, done.final_text.as_str()), (Status::Ok, "finished"));
     fs::write(dir.join("read-prompt"), "").unwrap();
     let bytes = dir.join("bytes");
@@ -207,7 +207,7 @@ fn the_time_limit_stops_the_run() {
         let mut spec = fake_spec(engine, test, "hang");
         spec.time_limit = Some(Duration::from_millis(300));
         let started = Instant::now();
-        let done = pneuma::run(spec).unwrap();
+        let done = tau::run(spec).unwrap();
 
         assert_eq!(done.status, Status::TimedOut);
         assert_eq!(done.error.as_deref(), Some("time limit of 0.3s reached"));
@@ -221,7 +221,7 @@ fn the_time_limit_stops_the_run() {
 fn steady_output_does_not_put_off_the_time_limit() {
     let mut spec = fake_spec(Engine::ClaudeCode, "claude-flood", "flood");
     spec.time_limit = Some(Duration::from_millis(20));
-    let done = pneuma::run(spec).unwrap();
+    let done = tau::run(spec).unwrap();
     assert_eq!(done.status, Status::TimedOut);
     assert_ne!(done.final_text, "flooded");
     assert!(done.seconds < 3.0, "{}", done.seconds);
@@ -229,7 +229,7 @@ fn steady_output_does_not_put_off_the_time_limit() {
 
 #[test]
 fn wait_returns_the_result_after_the_events_were_read() {
-    let mut run = pneuma::start(fake_spec(Engine::ClaudeCode, "claude-wait", "ok eta")).unwrap();
+    let mut run = tau::start(fake_spec(Engine::ClaudeCode, "claude-wait", "ok eta")).unwrap();
     let events: Vec<Event> = run.by_ref().collect();
     let Some(Event::Done(last)) = events.last() else { panic!("no done event: {events:?}") };
     let done = run.wait();
@@ -250,7 +250,7 @@ fn a_cli_off_its_subscription_login_is_refused_and_never_run() {
         let spec = fake_spec(engine, &test, "ok");
         let dir = spec.cwd.clone().unwrap();
         fs::write(dir.join("login"), login).unwrap();
-        let done = pneuma::run(spec).unwrap();
+        let done = tau::run(spec).unwrap();
         assert_eq!(done.status, Status::Failed, "{test}");
         let error = done.error.unwrap();
         assert!(error.starts_with("refused to run: "), "{error}");
@@ -264,7 +264,7 @@ fn the_login_check_can_be_cancelled_and_obeys_the_time_limit() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-slow-login-cancel", "ok");
     let dir = spec.cwd.clone().unwrap();
     fs::write(dir.join("login"), "slow").unwrap();
-    let run = pneuma::start(spec).unwrap();
+    let run = tau::start(spec).unwrap();
     let status_command = recorded_pid(&dir, "status.pid");
     run.cancel();
     let done = run.wait();
@@ -275,7 +275,7 @@ fn the_login_check_can_be_cancelled_and_obeys_the_time_limit() {
     let dir = spec.cwd.clone().unwrap();
     fs::write(dir.join("login"), "slow").unwrap();
     spec.time_limit = Some(Duration::from_millis(200));
-    let done = pneuma::run(spec).unwrap();
+    let done = tau::run(spec).unwrap();
     assert_eq!(done.status, Status::TimedOut);
     assert_eq!(done.error.as_deref(), Some("time limit of 0.2s reached"));
     assert!(done.seconds < 3.0, "{}", done.seconds);
@@ -287,7 +287,7 @@ fn a_process_left_by_the_login_check_does_not_hold_the_run_up() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-login-helper", "ok theta");
     let dir = spec.cwd.clone().unwrap();
     fs::write(dir.join("login"), "helper").unwrap();
-    let done = pneuma::run(spec).unwrap();
+    let done = tau::run(spec).unwrap();
     assert_eq!(done.status, Status::Ok, "{:?}", done.error);
     assert!(done.seconds < 3.0, "{}", done.seconds);
     let helper = recorded_pid(&dir, "helper.pid");
@@ -298,7 +298,7 @@ fn a_process_left_by_the_login_check_does_not_hold_the_run_up() {
 #[test]
 fn cancel_stops_the_whole_process_tree() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-tree", "tree");
-    let run = pneuma::start(spec.clone()).unwrap();
+    let run = tau::start(spec.clone()).unwrap();
     let cli = recorded_pid(spec.cwd.as_ref().unwrap(), "self.pid");
     let grandchild = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
     assert!(is_alive(cli) && is_alive(grandchild));
@@ -316,7 +316,7 @@ fn cancel_stops_the_whole_process_tree() {
 #[test]
 fn cancel_from_another_thread_kills_a_cli_that_ignores_sigterm() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-stubborn", "stubborn");
-    let mut run = pneuma::start(spec).unwrap();
+    let mut run = tau::start(spec).unwrap();
     assert!(matches!(run.next(), Some(Event::Session { .. })));
     let canceller = run.canceller();
     let started = Instant::now();
@@ -332,7 +332,7 @@ fn cancel_from_another_thread_kills_a_cli_that_ignores_sigterm() {
 fn a_clean_exit_leaves_the_agents_background_processes_running() {
     let spec = fake_spec(Engine::ClaudeCode, "claude-linger", "linger");
     let started = Instant::now();
-    let done = pneuma::run(spec.clone()).unwrap();
+    let done = tau::run(spec.clone()).unwrap();
     let grandchild = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
 
     // The background process holds the output pipes open; the run must not wait for it.
@@ -350,8 +350,7 @@ fn many_runs_in_parallel_stay_separate() {
     let runs: Vec<_> = (0..RUNS)
         .map(|i| {
             let engine = if i % 2 == 0 { Engine::ClaudeCode } else { Engine::Codex };
-            pneuma::start(fake_spec(engine, &format!("parallel-{i}"), &format!("ok run-{i}")))
-                .unwrap()
+            tau::start(fake_spec(engine, &format!("parallel-{i}"), &format!("ok run-{i}"))).unwrap()
         })
         .collect();
     for (i, run) in runs.into_iter().enumerate() {
@@ -365,34 +364,31 @@ fn many_runs_in_parallel_stay_separate() {
 #[test]
 fn a_missing_cli_fails_the_run_and_a_bad_spec_is_an_error() {
     let mut spec = RunSpec::new(Engine::Codex, "hi");
-    spec.program = Some("/no/such/pneuma-cli".into());
-    let done = pneuma::run(spec).unwrap();
+    spec.program = Some("/no/such/tau-cli".into());
+    let done = tau::run(spec).unwrap();
     assert_eq!(done.status, Status::Failed);
-    assert!(done.error.unwrap().starts_with("could not start /no/such/pneuma-cli: "));
+    assert!(done.error.unwrap().starts_with("could not start /no/such/tau-cli: "));
 
-    let Err(err) = pneuma::run(RunSpec::new(Engine::Codex, " ")) else {
-        panic!("expected an error")
-    };
+    let Err(err) = tau::run(RunSpec::new(Engine::Codex, " ")) else { panic!("expected an error") };
     assert!(matches!(err, Error::Invalid(_)));
     assert_eq!(err.to_string(), "invalid run: the prompt is empty");
 }
 
 /// Real model calls: run by hand with `cargo test -- --ignored smoke`.
 fn smoke(engine: Engine) {
-    let mut spec =
-        RunSpec::new(engine, "Run `echo pneuma` in the shell, then reply with exactly: ok");
+    let mut spec = RunSpec::new(engine, "Run `echo tau` in the shell, then reply with exactly: ok");
     spec.cwd = Some(common::scratch(&format!("smoke-{}", engine.name())));
     spec.time_limit = Some(Duration::from_secs(300));
-    let first = pneuma::run(spec.clone()).unwrap();
+    let first = tau::run(spec.clone()).unwrap();
     assert_eq!(first.status, Status::Ok, "{:?}", first.error);
     assert!(first.final_text.to_lowercase().contains("ok"), "{}", first.final_text);
     assert!(first.tokens.total() > 0);
 
     spec.prompt = "What did the command print? Reply with that one word.".into();
     spec.resume = first.session;
-    let second = pneuma::run(spec).unwrap();
+    let second = tau::run(spec).unwrap();
     assert_eq!(second.status, Status::Ok, "{:?}", second.error);
-    assert!(second.final_text.contains("pneuma"), "{}", second.final_text);
+    assert!(second.final_text.contains("tau"), "{}", second.final_text);
     assert_eq!(second.warning, None);
 }
 

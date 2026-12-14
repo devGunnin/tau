@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// The instruction added to a new session, before any bus help or caller text.
 pub const PREAMBLE: &str = "Work unattended and finish with a short report.";
 
-const BUS_HELP: &str = "Optional pneuma commands\n\
+const BUS_HELP: &str = "Optional tau commands\n\
 models | run [--detach [--after ID,ID]] --engine E --model M --effort L 'task'\n\
 peers | wait ID | cancel ID | send ID|parent 'text' | inbox [--wait]";
 
@@ -47,7 +47,7 @@ impl Engine {
     }
 }
 
-/// Environment of a CLI launched on a Pneuma bus.
+/// Environment of a CLI launched on a Tau bus.
 #[derive(Debug, Clone)]
 pub struct Lineage {
     pub bus: String,
@@ -118,7 +118,7 @@ impl RunSpec {
         Ok(())
     }
 
-    /// Text sent beside the prompt: Pneuma's preamble on a new session, then the caller's.
+    /// Text sent beside the prompt: Tau's preamble on a new session, then the caller's.
     pub(crate) fn system_text(&self) -> Option<String> {
         let extra = self.extra_system.as_deref().filter(|text| !text.trim().is_empty());
         if self.resume.is_some() {
@@ -164,7 +164,7 @@ fn check_flag_value(name: &str, value: Option<&str>) -> Result<(), Error> {
 pub enum Error {
     /// The `RunSpec` cannot be run as given.
     Invalid(String),
-    /// Pneuma cannot run in this process: it ignores SIGCHLD, so a CLI's process group
+    /// Tau cannot run in this process: it ignores SIGCHLD, so a CLI's process group
     /// could not be held.
     Refused(String),
 }
@@ -212,8 +212,8 @@ mod tests {
         spec.time_limit = Some(Duration::ZERO);
         assert_eq!(invalid(&spec), "the time limit must be above zero");
         spec.time_limit = None;
-        spec.cwd = Some("/no/such/pneuma/dir".into());
-        assert_eq!(invalid(&spec), "cwd /no/such/pneuma/dir is not a directory");
+        spec.cwd = Some("/no/such/tau/dir".into());
+        assert_eq!(invalid(&spec), "cwd /no/such/tau/dir is not a directory");
     }
 
     #[test]

@@ -64,7 +64,7 @@ pub struct Done {
     pub warning: Option<String>,
 }
 
-/// What a run reports while it works. Serialises to the JSON lines `pneuma run` prints.
+/// What a run reports while it works. Serialises to the JSON lines `tau run` prints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
