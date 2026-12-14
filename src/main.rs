@@ -1,6 +1,8 @@
 //! Headless runs and the commands agents use to coordinate on their bus.
 mod client;
 mod ledger;
+#[cfg(target_os = "linux")]
+mod reaper;
 mod server;
 
 use std::env;
@@ -30,7 +32,7 @@ usage: pneuma run --engine claude-code|codex --model M --effort L [--cwd D]
                   [--detach [--after ID,ID]] PROMPT
        pneuma models | peers | send ID|parent TEXT | inbox [--wait [SECS]]
        pneuma wait ID... [--timeout SECS] | cancel ID
-       pneuma serve [--listen HOST:PORT] [--state FILE]
+       pneuma serve [--listen HOST:PORT] [--state FILE] [--cleanup tree]
 
 PROMPT - reads stdin. Foreground runs stream JSON lines. --detach prints the id.";
 
@@ -38,9 +40,21 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_CANCELLED: u8 = 130;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
     let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     assert_ne!(previous, libc::SIG_ERR, "SIGCHLD can always be reset");
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    #[cfg(target_os = "linux")]
+    if command.as_deref() == Some(std::ffi::OsStr::new("__reap")) {
+        return reaper::run(args).unwrap_or_else(|err| {
+            eprintln!("pneuma: supervising CLI: {err}");
+            ExitCode::from(125)
+        });
+    }
+    let args = command.into_iter().chain(args).map(|arg| arg.into_string()).collect();
+    let Ok(args): Result<Vec<_>, _> = args else {
+        return usage_error("arguments must be valid UTF-8");
+    };
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("pneuma {}", env!("CARGO_PKG_VERSION"));
@@ -69,18 +83,37 @@ fn main() -> ExitCode {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn tree_cleanup_available() -> io::Result<()> {
+    reaper::check_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tree_cleanup_available() -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "it needs a Linux child subreaper"))
+}
+
 fn serve(args: &[String]) -> Result<ExitCode, String> {
     let mut listen = "127.0.0.1:0";
     let mut state = None;
+    let mut cleanup = false;
     for pair in args.chunks(2) {
         match pair {
             [flag, value] if flag == "--listen" => listen = value,
             [flag, value] if flag == "--state" => state = Some(std::path::Path::new(value)),
-            _ => return Ok(usage_error("expected --listen HOST:PORT or --state FILE")),
+            [flag, value] if flag == "--cleanup" && value == "tree" => cleanup = true,
+            _ => {
+                return Ok(usage_error(
+                    "expected --listen HOST:PORT, --state FILE or --cleanup tree (Linux)",
+                ));
+            }
         }
     }
+    if cleanup {
+        tree_cleanup_available().map_err(|err| format!("tree cleanup unavailable: {err}"))?;
+    }
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| e.to_string())?;
-    let bus = server::start(listen, state)?;
+    let bus = server::start(listen, state, cleanup)?;
     debug_assert!(bus.url.starts_with("http://") && bus.url.contains("/#"));
     println!("{}", bus.url);
     signals.forever().next().expect("the signal iterator stays open");
@@ -130,7 +163,7 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         (Err(env::VarError::NotPresent), Some(index)) => {
             return detach_root(args, &job, index, stdin_prompt);
         }
-        (Err(env::VarError::NotPresent), None) => match server::start("127.0.0.1:0", None) {
+        (Err(env::VarError::NotPresent), None) => match server::start("127.0.0.1:0", None, false) {
             Ok(server) => server.url,
             Err(err) => return Ok(finish(&unstarted(Status::Failed, Some(err), started))),
         },

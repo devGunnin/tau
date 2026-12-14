@@ -1,4 +1,7 @@
 //! Standalone server, including real HTTP clients and restart from the journal.
+#[cfg(target_os = "linux")]
+#[path = "bus/cleanup.rs"]
+mod cleanup;
 mod common;
 
 use common::{fake_dir, scratch, wait_until};
@@ -61,8 +64,13 @@ fn success(child: Child) -> String {
 
 impl Server {
     fn start(dir: &Path) -> Self {
+        Self::with_args(dir, &[])
+    }
+
+    fn with_args(dir: &Path, extra: &[&str]) -> Self {
         let process = command(dir)
             .args(["serve", "--listen", "127.0.0.1:0", "--state", "ledger"])
+            .args(extra)
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
@@ -92,6 +100,15 @@ impl Server {
         );
         cmd.env("PNEUMA_NAME", id).args(extra).arg(prompt);
         cmd
+    }
+    /// Starts `prompt` on `engine` in the subdirectory `id`, which it creates.
+    #[cfg(target_os = "linux")]
+    fn run_on(&self, dir: &Path, id: &str, engine: &str, prompt: &str) {
+        fs::create_dir(dir.join(id)).unwrap();
+        let args = ["run", "--detach", "--engine", engine, "--model", "m", "--effort", "high"];
+        let child =
+            self.client(dir, &args).env("PNEUMA_NAME", id).args(["--cwd", id, prompt]).spawn();
+        assert_eq!(success(child.unwrap()).trim(), id);
     }
     fn run(&self, dir: &Path, id: &str, extra: &[&str], prompt: &str) {
         let child = self.submit(dir, id, extra, prompt).spawn().unwrap();

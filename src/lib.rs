@@ -23,5 +23,5 @@ mod run;
 mod spec;
 
 pub use event::{Done, Event, Status, Tokens};
-pub use run::{Canceller, Run, run, start};
+pub use run::{Canceller, Run, run, start, start_reaping};
 pub use spec::{Engine, Error, Lineage, PREAMBLE, RunSpec};

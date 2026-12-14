@@ -27,6 +27,22 @@ printf '%s' "$stdin" > prompt.txt
 prompt=$(printf '%s\n' "$stdin" | tail -n 1)
 mode=${prompt%% *}
 
+# Leaves one child in the CLI's group and a TERM-proof daemon in a new session.
+detach() {
+  echo "$PPID" > supervisor.pid
+  echo $$ > self.pid
+  sleep 30 &
+  echo $! > group.pid
+  setsid env -i sh -c 'trap "" TERM; echo $$ > session.pid; sleep 30 & echo $! > leaf.pid; wait' \
+    < /dev/null > /dev/null 2>&1 &
+  attempts=0
+  while [ ! -s leaf.pid ]; do
+    [ "$attempts" -lt 300 ] || exit 1
+    attempts=$((attempts + 1))
+    sleep 0.01
+  done
+}
+
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
 echo '{"type":"turn.started"}'
 
@@ -38,6 +54,9 @@ case $mode in
     ;;
   slow-child)
     sleep 0.5
+    ;;
+  detach-*)
+    detach
     ;;
   followup)
     # Long enough that a root which does not wait is gone before the marker appears.
@@ -52,7 +71,10 @@ case $mode in
     echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
     exit 1
     ;;
-  hang)
+  detach-fail)
+    exit 3
+    ;;
+  hang | detach-hang)
     echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"working on it"}}'
     sleep 20 &
     wait

@@ -2,15 +2,24 @@
 # Fake Claude Code CLI for tests. It records its arguments and prompt in the working
 # directory; the first word of the prompt (read from stdin) picks the behaviour.
 # A file named `login` in the working directory changes what `auth status` does: `api`
-# reports an API-key login, `failing` exits 1 after a valid report, `slow` never answers
-# `helper` leaves a process holding the output open, and `gated` waits for a file.
+# reports an API-key login, `failing` and `exit-125`/`exit-127` exit after a valid report,
+# `slow` delays the report, `helper` leaves its output open, and `gated` waits for a file.
 if [ "$1 $2" = "auth status" ]; then
   login=$(cat login 2>/dev/null)
   method=claude.ai
   [ "$login" = api ] && method=api_key
-  [ "$login" = slow ] && { echo $$ > status.pid; sleep 20; }
+  case $login in
+    slow | gated | helper | exit-125 | exit-127)
+      echo "$PPID" > login-supervisor.pid
+      echo $$ > status.pid
+      ;;
+  esac
+  if [ "$login" = slow ]; then
+    sleep 20 &
+    echo $! > helper.pid
+    wait
+  fi
   if [ "$login" = gated ]; then
-    echo $$ > status.pid
     attempts=0
     while [ ! -f continue-login ]; do
       [ "$attempts" -lt 300 ] || exit 1
@@ -21,7 +30,10 @@ if [ "$1 $2" = "auth status" ]; then
   [ "$login" = helper ] && { sleep 20 & echo $! > helper.pid; }
   echo "warning: diagnostics that are not part of the report" >&2
   printf '{"loggedIn":true,"authMethod":"%s","apiProvider":"firstParty","email":"someone@example.com"}\n' "$method"
-  [ "$login" = failing ] && exit 1
+  case $login in
+    failing) exit 1 ;;
+    exit-125 | exit-127) exit "${login#exit-}" ;;
+  esac
   exit 0
 fi
 printf '%s\n' "$@" > args.txt
@@ -45,6 +57,21 @@ answer() {
 }
 result() {
   printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s","total_cost_usd":0.0125,"usage":{"input_tokens":4,"cache_creation_input_tokens":20,"cache_read_input_tokens":200,"output_tokens":80},"modelUsage":{"fake":{"inputTokens":4,"outputTokens":80,"cacheReadInputTokens":200,"cacheCreationInputTokens":20}}}\n' "$1" "$session"
+}
+# Leaves one child in the CLI's group and a TERM-proof daemon in a new session.
+detach() {
+  echo "$PPID" > supervisor.pid
+  echo $$ > self.pid
+  sleep 30 &
+  echo $! > group.pid
+  setsid env -i sh -c 'trap "" TERM; echo $$ > session.pid; sleep 30 & echo $! > leaf.pid; wait' \
+    < /dev/null > /dev/null 2>&1 &
+  attempts=0
+  while [ ! -s leaf.pid ]; do
+    [ "$attempts" -lt 300 ] || exit 1
+    attempts=$((attempts + 1))
+    sleep 0.01
+  done
 }
 complete() {
   init
@@ -132,6 +159,12 @@ tree-child')
     sleep 20 &
     wait
     ;;
+  escape)
+    trap '' TERM
+    echo $$ > self.pid
+    setsid env -i sh -c 'echo $$ > grandchild.pid; sleep 20 & echo $! > leaf.pid; wait' &
+    wait
+    ;;
   stubborn)
     trap '' TERM
     init
@@ -142,6 +175,21 @@ tree-child')
     sleep 20 &
     echo $! > grandchild.pid
     echo $$ > self.pid
+    wait
+    ;;
+  detach-ok)
+    detach
+    complete
+    ;;
+  detach-fail)
+    detach
+    init
+    exit 3
+    ;;
+  detach-hang)
+    detach
+    init
+    sleep 30 &
     wait
     ;;
   linger)

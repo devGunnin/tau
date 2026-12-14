@@ -151,11 +151,23 @@ run tree. Each engine has its own process group so cancelling a helper spares it
 siblings. Pneuma sends each affected group SIGTERM, then SIGKILL after 3 seconds.
 During the login check, the status command's process group gets SIGKILL immediately.
 `done` is still printed, also when the signal comes before the CLI was started: while the
-prompt is read or the login is checked. A process that moved itself to another group or
-session escapes.
+prompt is read or the login is checked. Closing stdout during a run cancels it when
+Pneuma next writes.
 
-Unmanaged background processes can outlive a clean engine exit. Closing stdout during
-a run cancels it when Pneuma next writes.
+By default a background process can outlive a clean exit, and changing groups or
+sessions can escape cancellation. On Linux, use `pneuma serve --cleanup tree` to
+run each login check and engine in a private session under its own child subreaper.
+When the CLI exits, the supervisor kills and reaps its remaining descendants, including
+those in new sessions. Bus helpers have separate supervisors and keep their usual
+lifetimes. The server needs a local PID namespace view of `/proc` with
+`/proc/thread-self/children`.
+
+If Linux denies a signal or a child cannot be reaped within five seconds, the run
+reports the cleanup error in `done.error`, including on cancellation and timeout.
+Such a child can survive. If the supervisor itself fails to answer a forced stop
+within six seconds, the server kills that supervisor and reports incomplete cleanup.
+If the server dies, the supervisor wakes and drains the run. Killing the supervisor
+itself with SIGKILL can leave descendants behind.
 
 ## What Pneuma adds to a run
 
@@ -221,11 +233,11 @@ for event in run {
 - Unix only.
 - A Claude Code login by long-lived token (`claude setup-token`) is refused: only the
   `claude.ai` login counts as the subscription.
-- A program using the library must not ignore SIGCHLD: Pneuma has to wait for the CLI to
-  keep hold of its process group. The `pneuma` binary resets it for itself.
+- A library host must let Pneuma reap the children it starts. Ignoring SIGCHLD or
+  independently waiting for those children can release their PIDs early. The
+  `pneuma` binary resets SIGCHLD for itself.
 - Claude Code finds a session to resume only from the directory it was started in.
-- SIGKILL bypasses cleanup. Linux also signals engines when their host dies, but
-  subprocesses can survive an abrupt kill.
+- In default mode, abruptly killing the host can leave engine descendants running.
 - A background process the agent leaves holding the CLI's output open delays `done` by up
   to 2 seconds after a clean exit.
 

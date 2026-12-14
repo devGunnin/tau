@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -29,7 +28,7 @@ pub(crate) enum Denied {
     /// The CLI could not be started at all, most often because it is not installed.
     NotStarted(io::Error),
     /// The run was cancelled or reached its time limit during the check.
-    Stopped(Status),
+    Stopped(Status, Option<String>),
 }
 
 struct Report {
@@ -55,7 +54,7 @@ impl From<io::Error> for Halt {
 /// a cloud provider in the CLI's own configuration would bill the run elsewhere.
 pub(crate) fn require_subscription(
     engine: Engine,
-    program: &Path,
+    program: &process::Program,
     cwd: Option<&Path>,
     stopped: &dyn Fn() -> Option<Status>,
 ) -> Result<(), Denied> {
@@ -101,32 +100,33 @@ fn codex_problem(stdout: &str, stderr: &str) -> Option<String> {
 
 /// Runs the CLI's own status command. The inner error says why it gave no usable report.
 fn status_report(
-    program: &Path,
+    program: &process::Program,
     args: [&str; 2],
     cwd: Option<&Path>,
     stopped: &dyn Fn() -> Option<Status>,
 ) -> Result<Result<Report, String>, Denied> {
-    let mut child = process::command(program.as_os_str(), cwd)
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Denied::NotStarted)?;
-    let halt = match follow(&mut child, stopped) {
-        Ok(report) => return Ok(Ok(report)),
+    let mut launch =
+        process::spawn(program, &args, cwd, None, Stdio::null()).map_err(Denied::NotStarted)?;
+    let halt = match follow(&mut launch.child, stopped) {
+        Ok(report) => {
+            launch.wait().map_err(Denied::NotStarted)?;
+            return Ok(Ok(report));
+        }
         Err(halt) => halt,
     };
-    // Nothing of a command that was given up on outlives the check.
-    if let Err(err) = stop(&mut child) {
-        return Ok(Err(format!("could not be stopped: {err}")));
-    }
-    match halt {
-        Halt::Stopped(status) => Err(Denied::Stopped(status)),
-        Halt::TimedOut => Ok(Err(format!("gave no answer in {CHECK_LIMIT:?}"))),
-        Halt::Io(err) => Ok(Err(format!("could not be followed: {err}"))),
-    }
+    let cleanup = launch
+        .force_stop(process::SUPERVISOR_GRACE)
+        .err()
+        .map(|err| format!("stopping login check: {err}"));
+    let problem = match halt {
+        Halt::Stopped(status) => return Err(Denied::Stopped(status, cleanup)),
+        Halt::TimedOut => format!("gave no answer in {CHECK_LIMIT:?}"),
+        Halt::Io(err) => format!("could not be followed: {err}"),
+    };
+    Ok(Err(match cleanup {
+        Some(detail) => format!("{problem}; {detail}"),
+        None => problem,
+    }))
 }
 
 /// Collects the command's output until it exits, without ever blocking on its pipes: a
@@ -183,17 +183,6 @@ fn read_some(stream: &mut Option<File>, text: &mut Vec<u8>) -> io::Result<()> {
         Err(err) => return Err(err),
     }
     assert!(text.len() <= REPORT_BYTES, "the kept report is bounded");
-    Ok(())
-}
-
-/// Kills the command's process group, unless the command has already been reaped: its
-/// group id is then no longer ours to signal.
-fn stop(child: &mut Child) -> io::Result<()> {
-    if child.try_wait()?.is_some() {
-        return Ok(());
-    }
-    process::signal_group(child.id(), libc::SIGKILL)?;
-    child.wait()?;
     Ok(())
 }
 
