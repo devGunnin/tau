@@ -70,6 +70,7 @@ Claude Code also checks the inbox after tool calls. Codex and agy can check it b
 `tau cancel ID` stops the run and its descendants. Foreground runs and `wait` report
 the final `done` record once the subtree finishes, including queued work.
 A detached root without a bus starts in its own session and prints its output log path to stderr.
+The log is named `tau-<32 hex digits>.log` in the system temporary directory.
 
 ### Shared bus
 
@@ -92,6 +93,8 @@ failed, so their dependents block. Use the new URL after a restart.
 HTTP clients send the URL fragment as `Authorization: Bearer TOKEN`. `GET /events`
 streams changes as JSON lines. `GET /peers` lists runs. JSON POSTs to `/run`, `/send`,
 `/inbox`, `/wait` and `/cancel` back the corresponding commands.
+For foreground runs, `POST /run` returns the numeric run key in the `tau-run-key`
+response header. Detached runs return the run ID without this header.
 
 ### Output
 
