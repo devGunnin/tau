@@ -24,7 +24,7 @@ use signal_hook::iterator::Signals;
 
 const MODELS: &str = "\
 claude-code   claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5    low medium high xhigh max
-codex         gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra              low medium high xhigh
+codex         gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra              low medium high xhigh
 agy           gemini-4-neon, gemini-4-hydrogen, gemini-4-carbon      low medium high xhigh";
 
 const USAGE: &str = "\
