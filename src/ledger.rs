@@ -175,6 +175,15 @@ struct Journal {
     offset: u64,
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the flock alive after we close the file.
+        if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            eprintln!("pneuma: warning: unlocking journal: {}", io::Error::last_os_error());
+        }
+    }
+}
+
 impl Journal {
     fn append(
         &mut self,
@@ -221,8 +230,9 @@ impl Ledger {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let offset = ledger.read_journal(&file, path)?;
-            ledger.journal = Some(Journal { file, offset });
+            let mut journal = Journal { file, offset: 0 };
+            journal.offset = ledger.read_journal(&journal.file, path)?;
+            ledger.journal = Some(journal);
         }
         Ok(ledger)
     }
@@ -537,6 +547,22 @@ mod tests {
         ledger.register(job("next", None, 0)).unwrap();
         assert!(ledger.key("next").is_ok());
         assert!(ledger.journal.unwrap().offset > offset);
+    }
+
+    #[test]
+    fn dropping_the_ledger_releases_the_lock_even_with_an_inherited_fd() {
+        let path = journal_path();
+        let ledger = Ledger::open(Some(&path)).unwrap();
+        // Like fork, try_clone keeps the same open file description alive.
+        let inherited = ledger.journal.as_ref().unwrap().file.try_clone().unwrap();
+        let error = Ledger::open(Some(&path)).err().expect("a second writer must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+        drop(ledger);
+        let reopened = Ledger::open(Some(&path));
+        std::fs::remove_file(path).unwrap();
+        reopened.expect("the inherited descriptor must not prevent reopening");
+        drop(inherited);
     }
 
     #[test]
