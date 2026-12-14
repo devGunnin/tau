@@ -160,7 +160,9 @@ run each login check and engine under its own child subreaper. Before reporting
 completion it kills and reaps remaining descendants, including those in new sessions.
 Each bus helper gets its own supervisor, so detached and queued helpers keep their
 usual lifetimes. This requires a local PID namespace view of `/proc` with
-`/proc/thread-self/children`. Killing the supervisor itself with SIGKILL bypasses cleanup.
+`/proc/thread-self/children`. A descendant Pneuma may not signal, such as one running
+as another user, fails the run with its PID. Killing the supervisor itself with SIGKILL
+takes the CLI with it but lets other descendants escape.
 
 ## What Pneuma adds to a run
 

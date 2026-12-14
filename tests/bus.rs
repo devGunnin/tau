@@ -98,6 +98,15 @@ impl Server {
         cmd.env("PNEUMA_NAME", id).args(extra).arg(prompt);
         cmd
     }
+    /// Starts `prompt` on `engine` in the subdirectory `id`, which it creates.
+    #[cfg(target_os = "linux")]
+    fn run_on(&self, dir: &Path, id: &str, engine: &str, prompt: &str) {
+        fs::create_dir(dir.join(id)).unwrap();
+        let args = ["run", "--detach", "--engine", engine, "--model", "m", "--effort", "high"];
+        let child =
+            self.client(dir, &args).env("PNEUMA_NAME", id).args(["--cwd", id, prompt]).spawn();
+        assert_eq!(success(child.unwrap()).trim(), id);
+    }
     fn run(&self, dir: &Path, id: &str, extra: &[&str], prompt: &str) {
         let child = self.submit(dir, id, extra, prompt).spawn().unwrap();
         assert_eq!(success(child).trim(), id);
@@ -434,6 +443,49 @@ fn tree_cleanup_survives_forced_stop_and_server_death() {
         }
         for pid in [leader, child, leaf] {
             assert!(!common::is_alive(pid), "{stop} left {pid} running");
+        }
+    }
+}
+
+/// What the fake CLIs' `detach-*` modes leave behind, once all of it is running.
+#[cfg(target_os = "linux")]
+fn detached(dir: &Path) -> Vec<u32> {
+    ["group.pid", "session.pid", "leaf.pid"]
+        .iter()
+        .map(|name| common::recorded_pid(dir, name))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
+    let dir = scratch("bus-cleanup-outcomes");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    for engine in ["claude-code", "codex"] {
+        let bystander = format!("{engine}-bystander");
+        bus.run_on(&dir, &bystander, engine, "detach-hang");
+        let kept = detached(&dir.join(&bystander));
+        for (outcome, status) in [("ok", "ok"), ("fail", "failed"), ("hang", "cancelled")] {
+            let id = format!("{engine}-{outcome}");
+            bus.run_on(&dir, &id, engine, &format!("detach-{outcome}"));
+            let started = detached(&dir.join(&id));
+            if outcome == "hang" {
+                bus.call(&dir, &["cancel", &id]);
+            }
+            let result = values(&bus.call(&dir, &["wait", &id]));
+            assert_eq!(result[0]["status"], status, "{result:?}");
+            for pid in started {
+                assert!(!common::is_alive(pid), "{id} left {pid} running");
+            }
+            for &pid in &kept {
+                assert!(common::is_alive(pid), "{id} took {bystander}'s {pid} with it");
+            }
+        }
+        bus.call(&dir, &["cancel", &bystander]);
+        let result = values(&bus.call(&dir, &["wait", &bystander]));
+        assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+        for pid in kept {
+            assert!(!common::is_alive(pid), "{bystander} left {pid} running");
         }
     }
 }

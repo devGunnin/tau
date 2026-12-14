@@ -4,6 +4,8 @@
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, ExitStatus};
+use std::thread;
+use std::time::Duration;
 
 use libc::{SIGCHLD, SIGKILL, SIGTERM, SIGUSR1};
 use signal_hook::iterator::Signals;
@@ -18,7 +20,7 @@ pub fn run(args: &[String]) -> io::Result<ExitCode> {
         return Err(io::Error::last_os_error());
     }
     check_procfs()?;
-    let child = Command::new(program).args(args).process_group(0).spawn()?;
+    let child = cli(program, args).spawn()?;
     let leader = i32::try_from(child.id()).expect("pid fits pid_t");
     assert!(leader > 1);
     let status = monitor(leader, &mut signals);
@@ -26,6 +28,26 @@ pub fn run(args: &[String]) -> io::Result<ExitCode> {
     let exit = status?;
     let code = exit.code().unwrap_or_else(|| 128 + exit.signal().expect("terminal status"));
     Ok(ExitCode::from(code as u8))
+}
+
+/// The CLI leads its own group so TERM spares us. It dies with us if we are killed outright.
+fn cli(program: &str, args: &[String]) -> Command {
+    let supervisor = std::process::id();
+    let mut command = Command::new(program);
+    command.args(args).process_group(0);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != supervisor {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    command
 }
 
 pub fn check_procfs() -> io::Result<()> {
@@ -107,26 +129,58 @@ fn send(target: i32, signal: i32) -> io::Result<()> {
     if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
 }
 
+/// Kills and reaps every remaining descendant. Each pass kills the children listed in procfs,
+/// since killing a parent hands us its children; ECHILD means the tree is empty.
 fn drain() -> io::Result<()> {
+    let mut refused = Vec::new();
     loop {
         // No concurrent waiter: even a child that exits during this pass pins its PID.
-        let pids = std::fs::read_to_string(CHILDREN)?;
-        for pid in pids.split_whitespace() {
-            let pid = pid.parse::<i32>().map_err(io::Error::other)?;
-            if pid <= 1 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid child PID"));
+        let listed = children()?;
+        let mut signalled = false;
+        for &pid in &listed {
+            if refused.contains(&pid) {
+                continue;
             }
-            send(pid, SIGKILL)?;
-        }
-        // Killing parents can bring us another generation. Drain zombies before enumerating again.
-        let mut flags = 0;
-        loop {
-            match wait(flags) {
-                Ok(Some(_)) => flags = libc::WNOHANG,
-                Ok(None) => break,
-                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+            match send(pid, SIGKILL) {
+                Ok(()) => signalled = true,
+                Err(err) if err.raw_os_error() == Some(libc::EPERM) => refused.push(pid),
                 Err(err) => return Err(err),
             }
+        }
+        // Only a signalled child is sure to exit, so only then may we block for one.
+        if !reap(signalled)? {
+            return Ok(());
+        }
+        if signalled {
+            continue;
+        }
+        if !listed.is_empty() {
+            return Err(io::Error::other(format!("could not kill descendants {refused:?}")));
+        }
+        // procfs may miss a child that is being reparented: look again shortly.
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn children() -> io::Result<Vec<i32>> {
+    let text = std::fs::read_to_string(CHILDREN)?;
+    let pids = text.split_whitespace().map(|pid| pid.parse::<i32>().map_err(io::Error::other));
+    let pids = pids.collect::<io::Result<Vec<_>>>()?;
+    if pids.iter().any(|&pid| pid <= 1) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid child PID"));
+    }
+    Ok(pids)
+}
+
+/// Reaps every exited child, first waiting for one if `block`. Returns whether any remain.
+fn reap(block: bool) -> io::Result<bool> {
+    let mut flags = if block { 0 } else { libc::WNOHANG };
+    loop {
+        match wait(flags) {
+            Ok(Some(_)) => flags = libc::WNOHANG,
+            Ok(None) => return Ok(true),
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => return Ok(false),
+            Err(err) => return Err(err),
         }
     }
 }

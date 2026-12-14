@@ -29,6 +29,7 @@ pub(crate) struct Program {
 
 /// The CLI with the environment every Pneuma invocation of it gets.
 pub(crate) fn command(program: &Program, cwd: Option<&Path>) -> Command {
+    assert!(cfg!(target_os = "linux") || !program.cleanup, "only Linux has the supervisor");
     let mut command = if program.cleanup {
         let mut wrapper = Command::new("/proc/self/exe");
         wrapper.arg("__reap").arg(&program.path);

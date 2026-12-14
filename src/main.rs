@@ -78,6 +78,16 @@ fn main() -> ExitCode {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn tree_cleanup_available() -> io::Result<()> {
+    reaper::check_procfs()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tree_cleanup_available() -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "it needs a Linux child subreaper"))
+}
+
 fn serve(args: &[String]) -> Result<ExitCode, String> {
     let mut listen = "127.0.0.1:0";
     let mut state = None;
@@ -86,7 +96,6 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
         match pair {
             [flag, value] if flag == "--listen" => listen = value,
             [flag, value] if flag == "--state" => state = Some(std::path::Path::new(value)),
-            #[cfg(target_os = "linux")]
             [flag, value] if flag == "--cleanup" && value == "tree" => cleanup = true,
             _ => {
                 return Ok(usage_error(
@@ -95,9 +104,8 @@ fn serve(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
     if cleanup {
-        reaper::check_procfs().map_err(|err| format!("tree cleanup unavailable: {err}"))?;
+        tree_cleanup_available().map_err(|err| format!("tree cleanup unavailable: {err}"))?;
     }
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| e.to_string())?;
     let bus = server::start(listen, state, cleanup)?;
