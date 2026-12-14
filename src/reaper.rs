@@ -22,22 +22,30 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
         supervise(launcher, &program, args)
     })();
     match result {
-        Ok(status) => {
-            report.write_all(&[0])?;
+        Ok((status, cleanup)) => {
+            // A leading NUL confirms the CLI's status. Any cleanup failure follows it as a warning.
+            let mut message = vec![0];
+            if let Some(err) = cleanup {
+                message.extend_from_slice(truncated(&err.to_string(), 4095).as_bytes());
+            }
+            report.write_all(&message)?;
             let code = status.code().unwrap_or_else(|| 128 + status.signal().expect("exit signal"));
             Ok(ExitCode::from(code as u8))
         }
         Err(err) => {
-            let detail = err.to_string();
-            // A single Linux PIPE_BUF write fits even if the parent is still waiting for us.
-            let mut end = detail.len().min(4096);
-            while !detail.is_char_boundary(end) {
-                end -= 1;
-            }
-            report.write_all(&detail.as_bytes()[..end])?;
+            report.write_all(truncated(&err.to_string(), 4096).as_bytes())?;
             Ok(ExitCode::from(125))
         }
     }
+}
+
+/// A single Linux PIPE_BUF write fits even if the parent is still waiting for us.
+fn truncated(detail: &str, limit: usize) -> &str {
+    let mut end = detail.len().min(limit);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
 }
 
 fn positive_id(arg: Option<OsString>) -> Option<i32> {
@@ -57,11 +65,11 @@ fn supervise(
     launcher: i32,
     program: &OsStr,
     args: impl Iterator<Item = OsString>,
-) -> io::Result<ExitStatus> {
+) -> io::Result<(ExitStatus, Option<io::Error>)> {
     let signals = supervisor_signals()?;
     // The launcher's death may have preceded handler installation.
     if unsafe { libc::getppid() } != launcher {
-        return Ok(ExitStatus::from_raw(SIGKILL));
+        return Ok((ExitStatus::from_raw(SIGKILL), None));
     }
     // SAFETY: the flag applies to this process only, before it starts any children.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
@@ -70,12 +78,13 @@ fn supervise(
     check_available()?;
     let (leader, exec_error) = fork_cli(cli(program, signals).args(args))?;
     let status = monitor(launcher, leader, &signals);
-    drain::descendants()?;
+    // A descendant that outlives cleanup must not change the outcome of the CLI's own work.
+    let cleanup = drain::descendants().err();
     let status = status?;
     if status.code() == Some(125) {
         check_exec(exec_error)?;
     }
-    Ok(status)
+    Ok((status, cleanup))
 }
 
 /// Return as soon as the child exists so a slow exec cannot prevent handling a stop.

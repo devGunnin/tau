@@ -394,6 +394,7 @@ struct Driver {
     cost_usd: Option<f64>,
     diagnostics: String,
     baseline_warning: Option<String>,
+    cleanup_warning: Option<String>,
     /// Closes when the driver ends, which releases the pipe workers.
     run_over: PipeWriter,
 }
@@ -421,6 +422,7 @@ impl Driver {
             cost_usd: None,
             diagnostics: String::new(),
             baseline_warning: cli.baseline_warning,
+            cleanup_warning: None,
             run_over: cli.run_over,
         };
         driver.run(cli.launch);
@@ -441,6 +443,13 @@ impl Driver {
                     format!("{problem}. {baseline}")
                 }
                 _ => problem,
+            });
+        }
+        if let Some(cleanup) = self.cleanup_warning.take() {
+            // Prepended, as the baseline warning's suffix must stay last.
+            done.warning = Some(match done.warning {
+                Some(other) => format!("{cleanup}. {other}"),
+                None => cleanup,
             });
         }
         drop(self.run_over);
@@ -500,7 +509,11 @@ impl Driver {
         if stopped.is_some() && !launch.supervised() {
             self.signal(&launch, libc::SIGKILL);
         }
-        (stopped, launch.wait())
+        let exit = launch.wait_with_cleanup_warning().map(|(exit, warning)| {
+            self.cleanup_warning = warning;
+            exit
+        });
+        (stopped, exit)
     }
 
     /// Asks the process tree to stop and returns when to kill it if it has not.

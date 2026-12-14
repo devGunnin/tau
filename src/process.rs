@@ -107,13 +107,23 @@ impl Launch<'_> {
         Err(io::Error::other(reason))
     }
 
-    pub fn wait(mut self) -> io::Result<ExitStatus> {
-        let exit =
-            self.child.wait().map_err(|err| io::Error::other(format!("wait for CLI: {err}")))?;
-        if let Some(errors) = &mut self.errors {
-            check_supervisor(errors, exit)?;
+    pub fn wait(self) -> io::Result<ExitStatus> {
+        let (exit, cleanup_warning) = self.wait_with_cleanup_warning()?;
+        if let Some(warning) = cleanup_warning {
+            eprintln!("pneuma: warning: {warning}");
         }
         Ok(exit)
+    }
+
+    /// A failed descendant cleanup is a warning: the CLI's own exit status still stands.
+    pub fn wait_with_cleanup_warning(mut self) -> io::Result<(ExitStatus, Option<String>)> {
+        let exit =
+            self.child.wait().map_err(|err| io::Error::other(format!("wait for CLI: {err}")))?;
+        let warning = match &mut self.errors {
+            Some(errors) => check_supervisor(errors, exit)?,
+            None => None,
+        };
+        Ok((exit, warning))
     }
 }
 
@@ -430,7 +440,11 @@ mod tests {
         let (run_over, run) = io::pipe().unwrap();
         feed.write_all(b"x").unwrap();
         assert!(wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
+        (&stream).read_exact(&mut [0]).unwrap();
         drop(run);
+        // A concurrent test's fork may hold `run` until its exec, so wait for the hangup first.
+        assert!(!wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
+        feed.write_all(b"x").unwrap();
         assert!(!wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN).unwrap());
 
         let (closed, feed) = io::pipe().unwrap();

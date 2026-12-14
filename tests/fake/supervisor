@@ -9,6 +9,10 @@ if [ "$5" = auth ]; then
 elif [ "$mode" = parser ]; then
     echo '{"type":"result","is_error":true,"subtype":"error_max_turns"}'
     fail
+elif [ "$mode" = cleanup-warning ]; then
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+    printf '\000permission denied killing child 4242' >"/proc/self/fd/$fd"
+    exit 0
 fi
 trap fail USR1 TERM
 touch ready
