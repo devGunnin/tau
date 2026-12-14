@@ -41,7 +41,7 @@ impl Program {
     pub fn reap_deferred(&self) {
         if let Some(mut child) = self.deferred_reap.take() {
             if let Err(err) = child.wait() {
-                eprintln!("pneuma: could not reap unresponsive supervisor: {err}");
+                eprintln!("tau: could not reap unresponsive supervisor: {err}");
             }
         }
     }
@@ -114,7 +114,7 @@ impl Launch<'_> {
     pub fn wait(self) -> io::Result<ExitStatus> {
         let (exit, cleanup_warning) = self.wait_with_cleanup_warning()?;
         if let Some(warning) = cleanup_warning {
-            eprintln!("pneuma: warning: {warning}");
+            eprintln!("tau: warning: {warning}");
         }
         Ok(exit)
     }
@@ -131,7 +131,7 @@ impl Launch<'_> {
     }
 }
 
-/// The CLI with the environment every Pneuma invocation of it gets.
+/// The CLI with the environment every Tau invocation of it gets.
 fn command(program: &Program, cwd: Option<&Path>) -> io::Result<(Command, Option<PipeReader>)> {
     let (mut command, errors) = if let Some(supervisor) = &program.supervisor {
         let (command, errors) = wrapper(supervisor, &program.path)?;
@@ -191,19 +191,16 @@ pub(crate) fn spawn<'a>(
         let paths =
             std::iter::once(bin.to_path_buf()).chain(path.iter().flat_map(env::split_paths));
         command.env("PATH", env::join_paths(paths).map_err(io::Error::other)?);
+        command.env_remove("TAU_NAME").env_remove("TAU_PARENT").env_remove("TAU_MAX_DEPTH");
         command
-            .env_remove("PNEUMA_NAME")
-            .env_remove("PNEUMA_PARENT")
-            .env_remove("PNEUMA_MAX_DEPTH");
-        command
-            .env("PNEUMA_BUS", &run.bus)
-            .env("PNEUMA_RUN", &run.id)
-            .env("PNEUMA_DEPTH", run.depth.to_string());
+            .env("TAU_BUS", &run.bus)
+            .env("TAU_RUN", &run.id)
+            .env("TAU_DEPTH", run.depth.to_string());
         if let Some(parent) = &run.parent {
-            command.env("PNEUMA_PARENT", parent);
+            command.env("TAU_PARENT", parent);
         }
         if let Some(limit) = run.max_depth {
-            command.env("PNEUMA_MAX_DEPTH", limit.to_string());
+            command.env("TAU_MAX_DEPTH", limit.to_string());
         }
     }
     let child = command

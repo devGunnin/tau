@@ -1,10 +1,10 @@
-# pneuma
+# Tau
 
 A thin runner for the Claude Code, Codex and agy (Antigravity) CLIs. It starts the CLI headless, streams what
 the agent does as JSON lines, and reports tokens, cost and the session to resume. It stays
 out of the agent's way: no rules, no reminders, no extra tools, no permission prompts.
 
-Models are used only through the CLIs' own subscription login, and Pneuma never reads or
+Models are used only through the CLIs' own subscription login, and Tau never reads or
 writes credentials. Before each run it asks the CLI how it is logged in (`claude auth
 status`, `codex login status`, `agy login --status`) and refuses to run unless the answer is a successful report
 of the subscription login. It
@@ -15,8 +15,9 @@ also withholds the variables that would switch a CLI to an API key or a cloud pr
 pins Codex to its built-in OpenAI provider. agy counts only when it reports a Google OAuth
 sign-in.
 
-This command line and its output are what other tools build on (Agora among them): a
-breaking change to either needs their agreement first.
+Tools such as [Aeon](https://github.com/devGunnin/aeon) depend on
+[Tau](https://github.com/devGunnin/tau)'s command line and output.
+Breaking changes to either need their agreement first.
 
 ## Install
 
@@ -29,16 +30,16 @@ cargo install --path .
 ## CLI
 
 ```
-pneuma run --engine claude-code|codex|agy --model M --effort X [--cwd D]
-           [--detach [--after ID,ID]]
-           [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
+tau run --engine claude-code|codex|agy --model M --effort X [--cwd D]
+        [--detach [--after ID,ID]]
+        [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `--engine` | `claude-code`, `codex` or `agy`. Required. |
 | `--model` | Passed to the CLI as given. Required. For agy, name the model without its effort suffix (`gemini-4-neon`, not `gemini-4-neon-high`): agy rejects both together. |
-| `--effort` | Required. Run `pneuma models` for example models and effort levels, available offline. |
+| `--effort` | Required. Run `tau models` for example models and effort levels, available offline. |
 | `--cwd` | Where the agent works. Default: the current directory. |
 | `--resume` | The `session` of an earlier `done` line, to continue that conversation. |
 | `--time-limit` | Seconds (decimals allowed) after which the run is stopped, login check included. Default: none. |
@@ -49,16 +50,16 @@ Flags also take `--flag=value`. After `--`, a prompt may start with dashes.
 
 ### Helpers and messages
 
-From either engine's shell, pick a helper and give it a task. Pneuma adds its binary directory to the engine's `PATH`.
+From either engine's shell, pick a helper and give it a task. Tau adds its binary directory to the engine's `PATH`.
 
 ```sh
-id=$(pneuma run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
-pneuma send "$id" "Focus on empty input"
-pneuma run --detach --after "$id" --engine claude-code --model sonnet --effort medium "Review the changes"
-pneuma wait "$id"
+id=$(tau run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
+tau send "$id" "Focus on empty input"
+tau run --detach --after "$id" --engine claude-code --model sonnet --effort medium "Review the changes"
+tau wait "$id"
 ```
 
-Use `pneuma peers` to find runs and `pneuma send parent "update"` to reply. `pneuma inbox`
+Use `tau peers` to find runs and `tau send parent "update"` to reply. `tau inbox`
 consumes unread JSON lines. `inbox --wait [SECS]` and `wait ID... [--timeout SECS]` wait
 indefinitely unless given seconds. An expired inbox wait prints nothing. An expired run
 wait exits nonzero and leaves the runs alone. Parents receive completion messages.
@@ -66,21 +67,22 @@ Claude Code also checks the inbox after tool calls. Codex and agy can check it b
 
 `--detach` prints the id immediately. `--after` takes comma-separated ids. Work stays
 `pending` until all those engines succeed, or becomes `blocked` if any fails.
-`pneuma cancel ID` stops the run and its descendants. Foreground runs and `wait` report
+`tau cancel ID` stops the run and its descendants. Foreground runs and `wait` report
 the final `done` record once the subtree finishes, including queued work.
 A detached root without a bus starts in its own session and prints its output log path to stderr.
+The log is named `tau-<32 hex digits>.log` in the system temporary directory.
 
 ### Shared bus
 
-A root starts an in-process server for its tree. Engines inherit `PNEUMA_BUS`,
-`PNEUMA_RUN`, `PNEUMA_DEPTH` (root 0) and, for helpers, `PNEUMA_PARENT`. Set
-`PNEUMA_NAME` to name the next run or `PNEUMA_MAX_DEPTH` to opt into a depth limit.
+A root starts an in-process server for its tree. Engines inherit `TAU_BUS`,
+`TAU_RUN`, `TAU_DEPTH` (root 0) and, for helpers, `TAU_PARENT`. Set
+`TAU_NAME` to name the next run or `TAU_MAX_DEPTH` to opt into a depth limit.
 A name can be reused after its engine finishes. Unread messages carry over. `peers` and
 `wait` use the latest run with that name when the request starts. Reuse during a wait
 leaves that wait attached to the original run.
 
-To share a bus across shells or inspect detached roots, start `pneuma serve [--state FILE]`
-and export its printed URL as `PNEUMA_BUS` in the clients. The default address is
+To share a bus across shells or inspect detached roots, start `tau serve [--state FILE]`
+and export its printed URL as `TAU_BUS` in the clients. The default address is
 `127.0.0.1:0`. With `--listen HOST:PORT` use a trusted network or tunnel. **Anyone with
 the URL can run unsandboxed jobs on the server host**, using its login and the requested
 absolute working directory. Keep the URL and state file private. HTTP is unencrypted.
@@ -91,6 +93,8 @@ failed, so their dependents block. Use the new URL after a restart.
 HTTP clients send the URL fragment as `Authorization: Bearer TOKEN`. `GET /events`
 streams changes as JSON lines. `GET /peers` lists runs. JSON POSTs to `/run`, `/send`,
 `/inbox`, `/wait` and `/cancel` back the corresponding commands.
+For foreground runs, `POST /run` returns the numeric run key in the `tau-run-key`
+response header. Detached runs return the run ID without this header.
 
 ### Output
 
@@ -118,8 +122,8 @@ Foreground runs print one JSON object per line on stdout, ending with `done`.
 | --- | --- | --- |
 | `ok` | 0 | The CLI finished its turn and exited cleanly. |
 | `failed` | 1 | The CLI reported an error, crashed, could not be started, or is not on its subscription login. `error` says why. |
-| `timed_out` | 124 | `--time-limit` passed and Pneuma stopped the run. |
-| `cancelled` | 130 | Pneuma received SIGINT, SIGTERM or SIGHUP and stopped the run. |
+| `timed_out` | 124 | `--time-limit` passed and Tau stopped the run. |
+| `cancelled` | 130 | Tau received SIGINT, SIGTERM or SIGHUP and stopped the run. |
 
 When one engine process completes several turns, `final_text` keeps their nonempty reports
 in order, separated by a blank line. A later failure sets the run status and error while
@@ -128,7 +132,7 @@ last streamed message.
 
 A bad run command line exits 2 with a message on stderr and prints no JSON.
 
-`timed_out` and `cancelled` say that Pneuma stopped the process. `final_text`, `tokens` and
+`timed_out` and `cancelled` say that Tau stopped the process. `final_text`, `tokens` and
 `session` still hold what the run produced up to then, so a stopped run can be resumed.
 
 ### Tokens and cost
@@ -145,27 +149,27 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
 - Claude Code streams changes in usage per assistant message ID, including between results.
   Each result reconciles the counters against all-model totals where available, then against
   that turn’s usage. Between results, the last reported cost accompanies the live token estimate.
-- Codex prints a session's lifetime usage, and only when a turn completes. Pneuma reads the
+- Codex prints a session's lifetime usage, and only when a turn completes. Tau reads the
   session's record under `$CODEX_HOME/sessions` (default `~/.codex`) to subtract earlier
   runs and recover counts when the CLI omits usage or stops early. If the record is
   missing or incomplete, `warning` says which numbers are affected. Without a resume
   baseline, session totals appear only in `done` with the R7 warning. They are omitted
   from `usage` so a client that loses `done` cannot mistake them for this run's tokens.
-- agy reports usage per model call; Pneuma sums those. Its turn result reports the whole
+- agy reports usage per model call; Tau sums those. Its turn result reports the whole
   conversation, earlier runs included, so it is not used. Thinking counts as `output`.
 
 ### Stopping
 
 SIGINT, SIGTERM or SIGHUP to a foreground run, or its optional time limit, stops the
 run tree. Each engine has its own process group so cancelling a helper spares its
-siblings. Pneuma sends each affected group SIGTERM, then SIGKILL after 3 seconds.
+siblings. Tau sends each affected group SIGTERM, then SIGKILL after 3 seconds.
 During the login check, the status command's process group gets SIGKILL immediately.
 `done` is still printed, also when the signal comes before the CLI was started: while the
 prompt is read or the login is checked. Closing stdout during a run cancels it when
-Pneuma next writes.
+Tau next writes.
 
 By default a background process can outlive a clean exit, and changing groups or
-sessions can escape cancellation. On Linux, use `pneuma serve --cleanup tree` to
+sessions can escape cancellation. On Linux, use `tau serve --cleanup tree` to
 run each login check and engine in a private session under its own child subreaper.
 When the CLI exits, the supervisor kills and reaps its remaining descendants, including
 those in new sessions. Bus helpers have separate supervisors and keep their usual
@@ -179,7 +183,7 @@ within six seconds, the server kills that supervisor and reports incomplete clea
 If the server dies, the supervisor wakes and drains the run. Killing the supervisor
 itself with SIGKILL can leave descendants behind.
 
-## What Pneuma adds to a run
+## What Tau adds to a run
 
 The CLIs are started like this, with the prompt on stdin:
 
@@ -196,7 +200,7 @@ agy --print= --input-format=stream-json --output-format=stream-json
 
 agy takes the prompt as one `stream-json` message on stdin.
 
-Permissions and the sandbox are bypassed. Pneuma does not sandbox: choose `--cwd`, the
+Permissions and the sandbox are bypassed. Tau does not sandbox: choose `--cwd`, the
 user and the machine with that in mind.
 
 Native subagents are disabled for Claude Code and Codex so they use the same explicit
@@ -208,21 +212,21 @@ it also gets a list of optional helper and messaging commands.
 Codex and agy. A resumed session skips the preamble.
 
 The CLIs' own configuration (CLAUDE.md, AGENTS.md, hooks, MCP servers, plugins) applies
-as it would in a terminal. Pneuma does not touch it.
+as it would in a terminal. Tau does not touch it.
 
 ## Library
 
 The Rust library runs individual engines. The command line adds the shared bus and tree accounting.
 
 ```rust
-use pneuma::{Engine, Event, RunSpec};
+use tau::{Engine, Event, RunSpec};
 use std::time::Duration;
 
 let mut spec = RunSpec::new(Engine::Codex, "Fix the failing test.");
 spec.cwd = Some("/work/repo".into());
 spec.time_limit = Some(Duration::from_secs(3600));
 
-let run = pneuma::start(spec)?;
+let run = tau::start(spec)?;
 let cancel = run.canceller(); // Clone + Send: cancel from any thread
 for event in run {
     match event {
@@ -249,9 +253,9 @@ for event in run {
 - Unix only.
 - A Claude Code login by long-lived token (`claude setup-token`) is refused: only the
   `claude.ai` login counts as the subscription.
-- A library host must let Pneuma reap the children it starts. Ignoring SIGCHLD or
+- A library host must let Tau reap the children it starts. Ignoring SIGCHLD or
   independently waiting for those children can release their PIDs early. The
-  `pneuma` binary resets SIGCHLD for itself.
+  `tau` binary resets SIGCHLD for itself.
 - Claude Code finds a session to resume only from the directory it was started in.
 - In default mode, abruptly killing the host can leave engine descendants running.
 - A background process the agent leaves holding the CLI's output open delays `done` by up

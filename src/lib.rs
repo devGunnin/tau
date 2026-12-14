@@ -1,9 +1,9 @@
-//! Pneuma runs the Claude Code, Codex and agy CLIs headless and stays out of the agent's way.
+//! Tau runs the Claude Code, Codex and agy CLIs headless and stays out of the agent's way.
 //!
 //! ```no_run
-//! use pneuma::{Engine, Event, RunSpec};
+//! use tau::{Engine, Event, RunSpec};
 //!
-//! let run = pneuma::start(RunSpec::new(Engine::ClaudeCode, "List the files here."))?;
+//! let run = tau::start(RunSpec::new(Engine::ClaudeCode, "List the files here."))?;
 //! let cancel = run.canceller(); // hand to another thread to stop the run
 //! for event in run {
 //!     if let Event::Done(done) = event {
@@ -11,7 +11,7 @@
 //!     }
 //! }
 //! # drop(cancel);
-//! # Ok::<(), pneuma::Error>(())
+//! # Ok::<(), tau::Error>(())
 //! ```
 
 mod agy;

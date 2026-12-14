@@ -241,20 +241,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "pneuma"
-version = "0.1.0"
-dependencies = [
- "axum",
- "libc",
- "serde",
- "serde_json",
- "signal-hook",
- "tokio",
- "tokio-stream",
- "ureq",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -384,6 +370,20 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "tau"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tokio",
+ "tokio-stream",
+ "ureq",
+]
 
 [[package]]
 name = "tokio"

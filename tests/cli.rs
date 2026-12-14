@@ -1,4 +1,4 @@
-//! The `pneuma` binary against fake CLIs found on `PATH`: no model is called.
+//! The `tau` binary against fake CLIs found on `PATH`: no model is called.
 
 mod common;
 #[path = "cli/results.rs"]
@@ -13,12 +13,12 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{fake_dir, is_alive, recorded_pid, scratch, scratch_path, send_signal, wait_until};
-use pneuma::{Event, Status, Tokens};
+use tau::{Event, Status, Tokens};
 
-/// `pneuma run` in a scratch directory, with the fake CLIs first on `PATH`.
-fn pneuma(test: &str, args: &[&str]) -> Command {
+/// `tau run` in a scratch directory, with the fake CLIs first on `PATH`.
+fn tau(test: &str, args: &[&str]) -> Command {
     let path = format!("{}:{}", fake_dir().display(), env::var("PATH").unwrap());
-    let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_pneuma"));
+    let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_tau"));
     command
         .args(["run", "--effort", "high"])
         .args(args)
@@ -33,7 +33,7 @@ fn events(output: &Output) -> Vec<Event> {
     stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
-fn done(output: &Output) -> pneuma::Done {
+fn done(output: &Output) -> tau::Done {
     match events(output).pop() {
         Some(Event::Done(done)) => done,
         other => panic!("the last line is not done: {other:?}"),
@@ -43,7 +43,7 @@ fn done(output: &Output) -> pneuma::Done {
 #[test]
 fn prints_the_contract_json_lines_for_claude() {
     let args = ["--engine", "claude-code", "--model", "opus", "ok gamma"];
-    let output = pneuma("cli-claude", &args).output().unwrap();
+    let output = tau("cli-claude", &args).output().unwrap();
     assert_eq!(output.status.code(), Some(0));
 
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -73,7 +73,7 @@ fn codex_cost_is_null_and_a_resumed_session_reports_only_its_own_tokens() {
     fs::write(day.join("rollout-2026-12-13T00-34-17-thread-7.jsonl"), earlier).unwrap();
 
     let args = ["--engine=codex", "--model=m", "--resume", "thread-7", "--cwd", ".", "ok delta"];
-    let output = pneuma(test, &args).env("CODEX_HOME", &home).output().unwrap();
+    let output = tau(test, &args).env("CODEX_HOME", &home).output().unwrap();
     let result = done(&output);
     assert_eq!(result.status, Status::Ok);
     assert_eq!(result.session.as_deref(), Some("thread-7"));
@@ -82,7 +82,7 @@ fn codex_cost_is_null_and_a_resumed_session_reports_only_its_own_tokens() {
     assert!(String::from_utf8(output.stdout).unwrap().contains(r#""cost_usd":null"#));
 
     let unknown_home = home.join("nowhere");
-    let output = pneuma(test, &args).env("CODEX_HOME", &unknown_home).output().unwrap();
+    let output = tau(test, &args).env("CODEX_HOME", &unknown_home).output().unwrap();
     let result = done(&output);
     assert_eq!(result.tokens.output, 50);
     assert!(result.warning.unwrap().ends_with("token counts include the session's earlier runs"));
@@ -93,7 +93,7 @@ fn codex_cost_is_null_and_a_resumed_session_reports_only_its_own_tokens() {
 fn sigterm_stops_the_tree_and_still_prints_done() {
     let test = "cli-sigterm";
     let mut child =
-        pneuma(test, &["--engine", "claude-code", "--model", "m", "tree"]).spawn().unwrap();
+        tau(test, &["--engine", "claude-code", "--model", "m", "tree"]).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(lines.next().unwrap().unwrap().contains(r#""type":"session""#));
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -112,7 +112,7 @@ fn sigterm_stops_the_tree_and_still_prints_done() {
 #[test]
 fn sigint_cancels_too_and_the_time_limit_exits_124() {
     let mut child =
-        pneuma("cli-sigint", &["--engine", "codex", "--model", "m", "hang"]).spawn().unwrap();
+        tau("cli-sigint", &["--engine", "codex", "--model", "m", "hang"]).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(lines.next().unwrap().unwrap().contains(r#""type":"session""#));
     send_signal(child.id(), "-INT");
@@ -121,7 +121,7 @@ fn sigint_cancels_too_and_the_time_limit_exits_124() {
     assert_eq!(child.wait().unwrap().code(), Some(130));
 
     let args = ["--engine", "codex", "--model", "m", "--time-limit", "0.3", "hang"];
-    let output = pneuma("cli-limit", &args).output().unwrap();
+    let output = tau("cli-limit", &args).output().unwrap();
     assert_eq!(output.status.code(), Some(124));
     assert_eq!(done(&output).status, Status::TimedOut);
 }
@@ -137,13 +137,13 @@ fn a_codex_run_cut_short_takes_its_tokens_from_the_session_record() {
     fs::write(day.join(rollout), record).unwrap();
 
     let args = ["--engine", "codex", "--model", "m", "--time-limit", "0.3", "hang"];
-    let output = pneuma(test, &args).env("CODEX_HOME", &home).output().unwrap();
+    let output = tau(test, &args).env("CODEX_HOME", &home).output().unwrap();
     let result = done(&output);
     assert_eq!(result.status, Status::TimedOut);
     assert_eq!(result.tokens, Tokens { input: 500, output: 70, cache_read: 400, cache_write: 0 });
     assert_eq!(result.warning, None);
 
-    let output = pneuma(test, &args).env("CODEX_HOME", home.join("nowhere")).output().unwrap();
+    let output = tau(test, &args).env("CODEX_HOME", home.join("nowhere")).output().unwrap();
     let result = done(&output);
     assert_eq!(result.tokens, Tokens::default());
     assert!(result.warning.unwrap().ends_with("this unfinished run's tokens are unknown"));
@@ -151,7 +151,7 @@ fn a_codex_run_cut_short_takes_its_tokens_from_the_session_record() {
 
 #[test]
 fn reads_the_prompt_from_stdin_when_it_is_a_dash() {
-    let mut command = pneuma("cli-stdin", &["--engine", "claude-code", "--model", "m", "-"]);
+    let mut command = tau("cli-stdin", &["--engine", "claude-code", "--model", "m", "-"]);
     let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"ok from-stdin").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -161,12 +161,11 @@ fn reads_the_prompt_from_stdin_when_it_is_a_dash() {
 
 #[test]
 fn a_failed_run_exits_1_and_a_missing_cli_still_prints_done() {
-    let output =
-        pneuma("cli-fail", &["--engine", "codex", "--model", "m", "fail"]).output().unwrap();
+    let output = tau("cli-fail", &["--engine", "codex", "--model", "m", "fail"]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(done(&output).error.as_deref(), Some("usage limit reached"));
 
-    let mut command = pneuma("cli-missing", &["--engine", "codex", "--model", "m", "ok"]);
+    let mut command = tau("cli-missing", &["--engine", "codex", "--model", "m", "ok"]);
     let output = command.env("PATH", "/nonexistent").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let result = done(&output);
@@ -184,10 +183,10 @@ fn usage_errors_exit_2_and_print_no_json() {
         &["--engine", "codex", "--model", "m", "--cwd", "/no/such/dir", "ok"],
     ];
     for args in cases {
-        let output = pneuma("cli-usage", args).output().unwrap();
+        let output = tau("cli-usage", args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
-        assert!(String::from_utf8(output.stderr).unwrap().starts_with("pneuma: "), "{args:?}");
+        assert!(String::from_utf8(output.stderr).unwrap().starts_with("tau: "), "{args:?}");
     }
 }
 
@@ -197,7 +196,7 @@ fn api_keys_are_not_passed_to_the_cli() {
     let fakes = scratch("cli-env-bin");
     // Records which of three names are set, for the login check and for the run: no values.
     let script = r#"#!/bin/sh
-for name in ANTHROPIC_API_KEY OPENAI_API_KEY PNEUMA_TEST_MARKER; do
+for name in ANTHROPIC_API_KEY OPENAI_API_KEY TAU_TEST_MARKER; do
   eval "[ -n \"\${$name+set}\" ]" && echo "$1 $name" >> seen.txt
 done
 [ "$1" = auth ] && echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' && exit 0
@@ -206,15 +205,15 @@ cat > /dev/null
     fs::write(fakes.join("claude"), script).unwrap();
     let chmod = Command::new("chmod").arg("+x").arg(fakes.join("claude")).status().unwrap();
     assert!(chmod.success());
-    let mut command = pneuma(test, &["--engine", "claude-code", "--model", "m", "ok"]);
+    let mut command = tau(test, &["--engine", "claude-code", "--model", "m", "ok"]);
     let path = format!("{}:{}", fakes.display(), env::var("PATH").unwrap());
     command.env("PATH", path).env("ANTHROPIC_API_KEY", "sk-test").env("OPENAI_API_KEY", "sk-test");
-    let output = command.env("PNEUMA_TEST_MARKER", "kept").output().unwrap();
+    let output = command.env("TAU_TEST_MARKER", "kept").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
 
     let seen = fs::read_to_string(scratch_path(test).join("seen.txt")).unwrap();
     let names: Vec<&str> = seen.lines().collect();
-    assert_eq!(names, ["auth PNEUMA_TEST_MARKER", "-p PNEUMA_TEST_MARKER"]);
+    assert_eq!(names, ["auth TAU_TEST_MARKER", "-p TAU_TEST_MARKER"]);
 }
 
 #[test]
@@ -223,7 +222,7 @@ fn a_cli_that_is_not_on_its_subscription_login_is_refused_and_never_run() {
         [("claude-code", "api"), ("codex", "api"), ("claude-code", "failing"), ("codex", "failing")]
     {
         let test = format!("cli-login-{login}-{engine}");
-        let mut command = pneuma(&test, &["--engine", engine, "--model", "m", "ok"]);
+        let mut command = tau(&test, &["--engine", engine, "--model", "m", "ok"]);
         fs::write(scratch_path(&test).join("login"), login).unwrap();
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{test}");
@@ -231,7 +230,7 @@ fn a_cli_that_is_not_on_its_subscription_login_is_refused_and_never_run() {
         assert_eq!(result.status, Status::Failed);
         let error = result.error.unwrap();
         assert!(error.starts_with("refused to run: "), "{error}");
-        assert!(error.ends_with("Pneuma runs a CLI on its subscription login only"), "{error}");
+        assert!(error.ends_with("Tau runs a CLI on its subscription login only"), "{error}");
         assert!(!error.contains("sk-fake"), "{error}");
         assert!(!scratch_path(&test).join("args.txt").exists(), "{test}: the CLI was run");
     }
@@ -240,7 +239,7 @@ fn a_cli_that_is_not_on_its_subscription_login_is_refused_and_never_run() {
 #[test]
 fn a_stop_signal_during_the_login_check_stops_it_and_prints_done() {
     let test = "cli-slow-login";
-    let mut command = pneuma(test, &["--engine", "claude-code", "--model", "m", "ok"]);
+    let mut command = tau(test, &["--engine", "claude-code", "--model", "m", "ok"]);
     fs::write(scratch_path(test).join("login"), "slow").unwrap();
     let started = Instant::now();
     let child = command.spawn().unwrap();
@@ -258,7 +257,7 @@ fn a_stop_signal_during_the_login_check_stops_it_and_prints_done() {
 #[test]
 fn a_stop_signal_while_the_prompt_is_read_still_prints_done() {
     const SIGTERM_BIT: u64 = 1 << (libc::SIGTERM - 1);
-    let mut command = pneuma("cli-early-stop", &["--engine", "claude-code", "--model", "m", "-"]);
+    let mut command = tau("cli-early-stop", &["--engine", "claude-code", "--model", "m", "-"]);
     let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
     // Held open to the end: the prompt never arrives, so only the signal can end the wait.
     let stdin = child.stdin.take().unwrap();
@@ -279,7 +278,7 @@ fn a_stop_signal_while_the_prompt_is_read_still_prints_done() {
 
 #[test]
 fn a_parent_that_ignores_sigchld_does_not_break_the_run() {
-    let mut command = pneuma("cli-sigchld", &["--engine", "claude-code", "--model", "m", "ok"]);
+    let mut command = tau("cli-sigchld", &["--engine", "claude-code", "--model", "m", "ok"]);
     let ignore_sigchld = || {
         let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         if previous == libc::SIG_ERR { Err(io::Error::last_os_error()) } else { Ok(()) }

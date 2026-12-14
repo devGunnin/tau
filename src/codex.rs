@@ -456,7 +456,7 @@ mod tests {
         let first =
             snapshot(json!({"input_tokens":1100,"cached_input_tokens":100,"output_tokens":45}));
         let update = snapshot(json!({"output_tokens":46}));
-        let path = env::temp_dir().join(format!("pneuma-partial-{}", std::process::id()));
+        let path = env::temp_dir().join(format!("tau-partial-{}", std::process::id()));
         let baseline = Snapshot {
             input: Some(1100),
             output: Some(46),
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn resumed_usage_is_reported_without_the_earlier_runs() {
-        let root = env::temp_dir().join(format!("pneuma-codex-baseline-{}", std::process::id()));
+        let root = env::temp_dir().join(format!("tau-codex-baseline-{}", std::process::id()));
         let day = root.join("2026/12/13");
         fs::create_dir_all(&day).unwrap();
         let record = |input: u64, output: u64| {

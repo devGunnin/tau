@@ -89,41 +89,41 @@ case $mode in
   stop-root)
     set -e
     mkdir child
-    pneuma run --detach --engine claude-code --model m --effort high --cwd child tree > child.id
+    tau run --detach --engine claude-code --model m --effort high --cwd child tree > child.id
     complete
     ;;
   tree-root)
     set -e
-    env | grep '^PNEUMA_' > env.txt
-    pneuma inbox > empty-inbox.txt
-    pneuma inbox --hook > empty-hook.txt
+    env | grep '^TAU_' > env.txt
+    tau inbox > empty-inbox.txt
+    tau inbox --hook > empty-hook.txt
     mkdir child
-    child=$(pneuma run --detach --engine codex --model m --effort high --cwd child 'child task
+    child=$(tau run --detach --engine codex --model m --effort high --cwd child 'child task
 tree-child')
     printf '%s\n' "$child" > child.id
     attempts=0
-    while pneuma inbox --hook > hook.json && [ ! -s hook.json ]; do
+    while tau inbox --hook > hook.json && [ ! -s hook.json ]; do
       attempts=$((attempts + 1))
       [ "$attempts" -lt 100 ] || exit 9
       sleep 0.05
     done
-    pneuma peers > peers.txt
-    pneuma send "$child" pong
-    pneuma wait "$child" --timeout 5 > waited.txt
-    pneuma inbox --wait 5 > done-inbox.txt
+    tau peers > peers.txt
+    tau send "$child" pong
+    tau wait "$child" --timeout 5 > waited.txt
+    tau inbox --wait 5 > done-inbox.txt
     complete
     ;;
   after-root)
     set -e
     mkdir first second
-    first=$(pneuma run --detach --engine codex --model m --effort high --cwd first slow-child)
-    second=$(pneuma run --detach --after "$first" --engine codex --model m --effort high --cwd second followup)
+    first=$(tau run --detach --engine codex --model m --effort high --cwd first slow-child)
+    second=$(tau run --detach --after "$first" --engine codex --model m --effort high --cwd second followup)
     printf '%s\n' "$first" "$second" > children.txt
     complete
     ;;
   depth-root)
     code=0
-    pneuma run --detach --engine codex --model m --effort high ok > refused.out 2> refused.err || code=$?
+    tau run --detach --engine codex --model m --effort high ok > refused.out 2> refused.err || code=$?
     echo "$code" > refused.code
     complete
     ;;

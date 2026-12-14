@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use pneuma::{Canceller, Done, RunSpec, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tau::{Canceller, Done, RunSpec, Status};
 use tokio::sync::{Notify, futures::OwnedNotified, mpsc, watch};
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -41,7 +41,7 @@ impl Job {
             return Err("--after requires --detach".into());
         }
         if self.max_depth.is_some_and(|max| self.depth > max) {
-            return Err(format!("depth {} exceeds PNEUMA_MAX_DEPTH", self.depth));
+            return Err(format!("depth {} exceeds TAU_MAX_DEPTH", self.depth));
         }
         self.spec.validate().map_err(|e| e.to_string())
     }
@@ -179,7 +179,7 @@ impl Drop for Journal {
     fn drop(&mut self) {
         // A child between fork and exec can keep the flock alive after we close the file.
         if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } != 0 {
-            eprintln!("pneuma: warning: unlocking journal: {}", io::Error::last_os_error());
+            eprintln!("tau: warning: unlocking journal: {}", io::Error::last_os_error());
         }
     }
 }
@@ -244,10 +244,7 @@ impl Ledger {
         while reader.read_until(b'\n', &mut line)? != 0 {
             if !line.ends_with(b"\n") {
                 file.set_len(offset)?;
-                eprintln!(
-                    "pneuma: warning: dropped incomplete journal entry in {}",
-                    path.display()
-                );
+                eprintln!("tau: warning: dropped incomplete journal entry in {}", path.display());
                 break;
             }
             self.replay(serde_json::from_slice(&line)?)
@@ -506,8 +503,8 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pneuma::Engine;
     use std::time::Instant;
+    use tau::Engine;
 
     fn job(id: &str, parent: Option<&str>, depth: u64) -> Job {
         let mut spec = RunSpec::new(Engine::Codex, "work");
@@ -525,7 +522,7 @@ mod tests {
     }
 
     fn journal_path() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("pneuma-test-{}", crate::random_id().unwrap()))
+        std::env::temp_dir().join(format!("tau-test-{}", crate::random_id().unwrap()))
     }
 
     #[test]
@@ -605,7 +602,7 @@ mod tests {
         run.max_depth = Some(12);
         run.validate().unwrap();
         run.max_depth = Some(11);
-        assert!(run.validate().unwrap_err().contains("PNEUMA_MAX_DEPTH"));
+        assert!(run.validate().unwrap_err().contains("TAU_MAX_DEPTH"));
     }
 
     #[test]

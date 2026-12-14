@@ -18,7 +18,7 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
             .to_vec();
     args.extend(["--disallowedTools".into(), "Task,Agent".into()]);
     if spec.lineage.is_some() {
-        let hook = serde_json::json!({"type":"command","command":"pneuma inbox --hook"});
+        let hook = serde_json::json!({"type":"command","command":"tau inbox --hook"});
         let settings = serde_json::json!({"hooks":{"PostToolUse":[{"hooks":[hook]}]}});
         args.push(format!("--settings={settings}"));
     }

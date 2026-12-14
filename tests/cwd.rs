@@ -7,7 +7,7 @@ use std::fs;
 use std::time::Duration;
 
 use common::{fake_spec, recorded_pid, scratch};
-use pneuma::{Engine, Status};
+use tau::{Engine, Status};
 
 #[test]
 fn relative_cwd_survives_a_host_chdir_during_login() {
@@ -19,7 +19,7 @@ fn relative_cwd_survives_a_host_chdir_during_login() {
     spec.cwd = Some(work.file_name().unwrap().into());
     spec.time_limit = Some(Duration::from_secs(3));
 
-    let run = pneuma::start(spec).unwrap();
+    let run = tau::start(spec).unwrap();
     recorded_pid(&work, "status.pid");
     env::set_current_dir(&elsewhere).unwrap();
     fs::write(work.join("continue-login"), "").unwrap();

@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use common::{fake_spec, is_alive, recorded_pid, send_signal, wait_until};
-use pneuma::{Engine, Status};
+use tau::{Engine, Status};
 
 fn entries(dir: &str) -> usize {
     fs::read_dir(dir).unwrap().count()
@@ -19,7 +19,7 @@ fn a_finished_run_frees_its_threads_and_pipes_while_a_background_process_lives()
     for round in 0..3 {
         let spec = fake_spec(Engine::ClaudeCode, &format!("threads-{round}"), "linger");
         let dir = spec.cwd.clone().unwrap();
-        let done = pneuma::run(spec).unwrap();
+        let done = tau::run(spec).unwrap();
         assert_eq!(done.status, Status::Ok, "{:?}", done.error);
         background.push(recorded_pid(&dir, "grandchild.pid"));
     }

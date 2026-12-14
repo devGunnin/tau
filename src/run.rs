@@ -49,7 +49,7 @@ impl TurnResults {
     }
 }
 
-/// Turns one engine's JSON output lines into Pneuma events.
+/// Turns one engine's JSON output lines into Tau events.
 pub(crate) trait Parser: Send {
     fn feed(&mut self, line: &Value) -> Vec<Event>;
     fn turns(&self) -> &TurnResults;
@@ -133,7 +133,7 @@ pub fn start(spec: RunSpec) -> Result<Run, Error> {
     start_with(spec, None)
 }
 
-/// Starts a supervised Linux run using the given absolute path to the Pneuma executable.
+/// Starts a supervised Linux run using the given absolute path to the Tau executable.
 #[doc(hidden)]
 pub fn start_reaping(spec: RunSpec, supervisor: &Path) -> Result<Run, Error> {
     if !cfg!(target_os = "linux") {
@@ -293,7 +293,7 @@ fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) -> io::Re
     let tx = control.clone();
     thread::Builder::new().spawn(move || {
         if let Err(err) = feed_prompt(stdin, stdin_text.as_bytes(), &stdin_run_over) {
-            report(&tx, Msg::Diagnostic(format!("pneuma: could not send the prompt: {err}")));
+            report(&tx, Msg::Diagnostic(format!("tau: could not send the prompt: {err}")));
         }
     })?;
     let tx = control.clone();
@@ -303,7 +303,7 @@ fn watch(child: &mut Child, stdin_text: String, control: &Sender<Msg>) -> io::Re
     let tx = control.clone();
     thread::Builder::new().spawn(move || match process::wait_for_exit(pid) {
         Ok(()) => report(&tx, Msg::Exited),
-        Err(err) => report(&tx, Msg::WatchFailed(format!("pneuma: lost the process: {err}"))),
+        Err(err) => report(&tx, Msg::WatchFailed(format!("tau: lost the process: {err}"))),
     })?;
     Ok(hold)
 }
@@ -350,13 +350,13 @@ fn pump(
         match process::wait_ready(stream.as_raw_fd(), run_over.as_raw_fd(), libc::POLLIN) {
             Ok(true) => {}
             Ok(false) => return,
-            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: poll failed: {err}"))),
+            Err(err) => break report(tx, Msg::Diagnostic(format!("tau: poll failed: {err}"))),
         }
         let read = match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => break report(tx, Msg::Diagnostic(format!("pneuma: read failed: {err}"))),
+            Err(err) => break report(tx, Msg::Diagnostic(format!("tau: read failed: {err}"))),
         };
         for part in chunk[..read].split_inclusive(|&byte| byte == b'\n') {
             pending.extend_from_slice(part);
@@ -439,7 +439,7 @@ impl Driver {
         }
         let mut done = self.finish(stopped, exit);
         if let Err(problem) = late {
-            // Agora recognizes cumulative Codex counts by the suffix of the baseline warning.
+            // Aeon recognizes cumulative Codex counts by the suffix of the baseline warning.
             done.warning = Some(match done.warning {
                 Some(baseline) if done.tokens != Tokens::default() => {
                     format!("{problem}. {baseline}")
@@ -458,7 +458,7 @@ impl Driver {
         let _ = self.events.send(Event::Done(done));
     }
 
-    /// Handles output until the CLI exits. Returns why Pneuma stopped it, if it did.
+    /// Handles output until the CLI exits. Returns why Tau stopped it, if it did.
     fn pump_until_exit(&mut self, launch: Launch<'_>) -> (Option<Status>, io::Result<ExitStatus>) {
         let mut forced = false;
         let mut stopped = None;
@@ -526,10 +526,10 @@ impl Driver {
 
     fn signal(&mut self, launch: &Launch<'_>, signal: libc::c_int) {
         if self.group_lost {
-            return self.note("pneuma: the process group was not signalled: it may not be ours");
+            return self.note("tau: the process group was not signalled: it may not be ours");
         }
         if let Err(err) = launch.signal(signal) {
-            self.note(&format!("pneuma: could not signal the process group: {err}"));
+            self.note(&format!("tau: could not signal the process group: {err}"));
         }
     }
 
@@ -576,7 +576,7 @@ impl Driver {
             Event::Usage { tokens, cost_usd } => {
                 self.tokens = *tokens;
                 self.cost_usd = *cost_usd;
-                // Only done carries the R7 warning. If it is lost, Agora treats the last
+                // Only done carries the R7 warning. If it is lost, Aeon treats the last
                 // usage as per-run, so never stream session-wide counters on their own.
                 if self.baseline_warning.is_some() {
                     debug_assert_eq!(self.engine, Engine::Codex);

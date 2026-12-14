@@ -1,4 +1,4 @@
-//! Run trees through the `pneuma` binary and the fake CLIs: no model is called.
+//! Run trees through the `tau` binary and the fake CLIs: no model is called.
 
 mod common;
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// Runs a claude-code root named `boss` to its own exit and returns its done line.
 fn run_root(dir: &Path, prompt: &str, envs: &[(&str, &str)]) -> Value {
     let path = format!("{}:/usr/bin:/bin", fake_dir().display());
-    let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_pneuma"));
+    let mut command = common::isolated_cli(env!("CARGO_BIN_EXE_tau"));
     command.args([
         "run",
         "--engine",
@@ -28,7 +28,7 @@ fn run_root(dir: &Path, prompt: &str, envs: &[(&str, &str)]) -> Value {
         "10",
         prompt,
     ]);
-    command.env("PATH", path).env("PNEUMA_NAME", "boss").env("CODEX_HOME", dir.join("codex-home"));
+    command.env("PATH", path).env("TAU_NAME", "boss").env("CODEX_HOME", dir.join("codex-home"));
     command.envs(envs.iter().copied()).current_dir(dir).stdin(Stdio::null());
     // A file, not a pipe: a detached run holding a pipe open would hide an early root exit.
     command.stdout(File::create(dir.join("root.jsonl")).unwrap());
@@ -74,14 +74,14 @@ fn env_value(path: &Path, name: &str) -> Option<String> {
 
 fn assert_lineage(dir: &Path, child: &str) {
     let root = dir.join("env.txt");
-    assert_eq!(env_value(&root, "PNEUMA_RUN").as_deref(), Some("boss"));
-    assert_eq!(env_value(&root, "PNEUMA_DEPTH").as_deref(), Some("0"));
-    assert_eq!(env_value(&root, "PNEUMA_PARENT"), None);
+    assert_eq!(env_value(&root, "TAU_RUN").as_deref(), Some("boss"));
+    assert_eq!(env_value(&root, "TAU_DEPTH").as_deref(), Some("0"));
+    assert_eq!(env_value(&root, "TAU_PARENT"), None);
     let inner = dir.join("child/env.txt");
     assert_ne!(child, "boss");
-    assert_eq!(env_value(&inner, "PNEUMA_RUN").as_deref(), Some(child));
-    assert_eq!(env_value(&inner, "PNEUMA_DEPTH").as_deref(), Some("1"));
-    assert_eq!(env_value(&inner, "PNEUMA_PARENT").as_deref(), Some("boss"));
+    assert_eq!(env_value(&inner, "TAU_RUN").as_deref(), Some(child));
+    assert_eq!(env_value(&inner, "TAU_DEPTH").as_deref(), Some("1"));
+    assert_eq!(env_value(&inner, "TAU_PARENT").as_deref(), Some("boss"));
 }
 
 fn assert_messages(dir: &Path, child: &str) {
@@ -108,11 +108,11 @@ fn assert_claude_hook_settings(dir: &Path) {
     let settings = args.lines().find_map(|arg| arg.strip_prefix("--settings="));
     let settings: Value = serde_json::from_str(settings.expect("no --settings=")).unwrap();
     let hooks = &settings["hooks"]["PostToolUse"];
-    assert!(hooks.to_string().contains(r#""command":"pneuma inbox --hook""#), "{settings}");
+    assert!(hooks.to_string().contains(r#""command":"tau inbox --hook""#), "{settings}");
 }
 
 #[test]
-fn absolute_launch_without_pneuma_on_path_supports_helpers_hooks_and_totals() {
+fn absolute_launch_without_tau_on_path_supports_helpers_hooks_and_totals() {
     let dir = scratch("tree-exchange");
     let done = run_root(&dir, "tree-root", &[]);
     let child = read(&dir.join("child.id")).trim().to_string();
@@ -161,7 +161,7 @@ fn the_root_outlives_its_engine_until_a_queued_follow_up_finishes() {
 #[test]
 fn a_max_depth_in_the_environment_refuses_a_deeper_run() {
     let dir = scratch("tree-depth");
-    let done = run_root(&dir, "depth-root", &[("PNEUMA_MAX_DEPTH", "0")]);
+    let done = run_root(&dir, "depth-root", &[("TAU_MAX_DEPTH", "0")]);
     assert_eq!(read(&dir.join("refused.code")).trim(), "2");
     assert_eq!(read(&dir.join("refused.out")), "");
     let error = read(&dir.join("refused.err"));
@@ -172,9 +172,9 @@ fn a_max_depth_in_the_environment_refuses_a_deeper_run() {
 #[test]
 fn stopping_the_root_during_drain_stops_its_detached_helper() {
     let dir = scratch("tree-stop");
-    let bin = Path::new(env!("CARGO_BIN_EXE_pneuma")).parent().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_tau")).parent().unwrap();
     let path = format!("{}:{}:{}", fake_dir().display(), bin.display(), env::var("PATH").unwrap());
-    let mut root = common::isolated_cli(env!("CARGO_BIN_EXE_pneuma"))
+    let mut root = common::isolated_cli(env!("CARGO_BIN_EXE_tau"))
         .args(["run", "--engine", "claude-code", "--model", "m", "--effort", "high", "stop-root"])
         .env("PATH", path)
         .current_dir(&dir)
