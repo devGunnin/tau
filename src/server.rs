@@ -24,6 +24,7 @@ use crate::{random_id, unstarted};
 
 #[derive(Clone)]
 pub struct Bus {
+    cleanup: bool,
     url: String,
     ledger: Arc<Mutex<Ledger>>,
 }
@@ -63,14 +64,14 @@ fn bad(message: String) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, message)
 }
 
-pub fn start(listen: &str, path: Option<&Path>) -> Result<Server, String> {
+pub fn start(listen: &str, path: Option<&Path>, cleanup: bool) -> Result<Server, String> {
     let listener = TcpListener::bind(listen).map_err(|e| format!("listen on {listen}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let token = random_id()?;
     let url = format!("http://{address}/#{token}");
     let ledger = Ledger::open(path).map_err(|e| format!("open state: {e}"))?;
-    let bus = Bus { url, ledger: Arc::new(Mutex::new(ledger)) };
+    let bus = Bus { cleanup, url, ledger: Arc::new(Mutex::new(ledger)) };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -486,7 +487,8 @@ impl Bus {
             if ledger.stopping || entry.cancelled {
                 return unstarted(Status::Cancelled, None, Instant::now());
             }
-            match pneuma::start(spec) {
+            let start = if self.cleanup { pneuma::start_reaping } else { pneuma::start };
+            match start(spec) {
                 Ok(run) => {
                     ledger.runs[key].cancel = Some(run.canceller());
                     run
@@ -536,7 +538,8 @@ mod tests {
     #[test]
     fn requests_use_the_ledger_after_a_lock_holder_panics() {
         let ledger = Arc::new(Mutex::new(Ledger::open(None).unwrap()));
-        let bus = Bus { url: "http://127.0.0.1:0/#test".into(), ledger: ledger.clone() };
+        let bus =
+            Bus { cleanup: false, url: "http://127.0.0.1:0/#test".into(), ledger: ledger.clone() };
         let result = std::thread::spawn(move || {
             let _guard = ledger.lock().unwrap();
             panic!("test panic while holding ledger");
@@ -552,6 +555,7 @@ mod tests {
 
     fn test_bus() -> Bus {
         Bus {
+            cleanup: false,
             url: "http://127.0.0.1:0/#test".into(),
             ledger: Arc::new(Mutex::new(Ledger::open(None).unwrap())),
         }

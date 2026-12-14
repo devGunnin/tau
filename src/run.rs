@@ -4,7 +4,6 @@ use std::env;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::panic;
-use std::path::Path;
 use std::process::{Child, ChildStdin, ExitStatus};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -16,7 +15,7 @@ use crate::claude::{self, Claude};
 use crate::codex;
 use crate::event::{Done, Event, Status, Tokens};
 use crate::login::{self, Denied};
-use crate::process;
+use crate::process::{self, Program};
 use crate::spec::{Engine, Error, RunSpec};
 
 /// How long a stopped CLI gets to exit on SIGTERM before the group is killed.
@@ -106,7 +105,17 @@ impl Iterator for Run {
 
 /// Returns at once; the run checks the CLI's login, then starts it. A CLI that is refused
 /// or cannot be started ends the run `failed`. Dropping the `Run` does not stop the CLI.
-pub fn start(mut spec: RunSpec) -> Result<Run, Error> {
+pub fn start(spec: RunSpec) -> Result<Run, Error> {
+    start_with(spec, false)
+}
+
+// Only the Pneuma binary implements the private supervisor command.
+#[doc(hidden)]
+pub fn start_reaping(spec: RunSpec) -> Result<Run, Error> {
+    start_with(spec, true)
+}
+
+fn start_with(mut spec: RunSpec, cleanup: bool) -> Result<Run, Error> {
     spec.validate()?;
     if let Some(cwd) = spec.cwd.as_mut().filter(|cwd| cwd.is_relative()) {
         let base = env::current_dir().map_err(|err| {
@@ -122,17 +131,24 @@ pub fn start(mut spec: RunSpec) -> Result<Run, Error> {
     let (control, inbox) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
     let watchers = control.clone();
+    let path = spec.program.take().unwrap_or_else(|| spec.engine.program().into());
+    let program = Program { path, cleanup };
     let driver = thread::Builder::new()
-        .spawn(move || launch(spec, watchers, inbox, event_tx))
+        .spawn(move || launch(spec, program, watchers, inbox, event_tx))
         .map_err(|err| Error::Refused(format!("could not start run driver: {err}")))?;
     Ok(Run { events, control, driver, done: None })
 }
 
 /// One whole run on its own thread. Whatever happens, the last event is `Done`.
-fn launch(mut spec: RunSpec, control: Sender<Msg>, inbox: Receiver<Msg>, events: Sender<Event>) {
+fn launch(
+    mut spec: RunSpec,
+    program: Program,
+    control: Sender<Msg>,
+    inbox: Receiver<Msg>,
+    events: Sender<Event>,
+) {
     let started = Instant::now();
-    let program = spec.program.clone().unwrap_or_else(|| spec.engine.program().into());
-    let not_started = |err: io::Error| format!("could not start {}: {err}", program.display());
+    let not_started = |err: io::Error| format!("could not start {}: {err}", program.path.display());
     let deadline = spec.time_limit.and_then(|limit| started.checked_add(limit));
     let stopped = || {
         // Nothing but a cancel can be in the inbox before the CLI and its watchers exist.
@@ -177,12 +193,13 @@ fn time_limit_error(stopped: Status, limit: Option<Duration>) -> Option<String> 
 /// A started CLI with its output parser and the threads that watch it.
 struct Cli {
     child: Child,
+    cleanup: bool,
     parser: Box<dyn Parser>,
     baseline_warning: Option<String>,
     run_over: PipeWriter,
 }
 
-fn start_cli(spec: &mut RunSpec, program: &Path, control: &Sender<Msg>) -> io::Result<Cli> {
+fn start_cli(spec: &mut RunSpec, program: &Program, control: &Sender<Msg>) -> io::Result<Cli> {
     let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
         Engine::ClaudeCode => (
             claude::args(spec),
@@ -195,14 +212,15 @@ fn start_cli(spec: &mut RunSpec, program: &Path, control: &Sender<Msg>) -> io::R
             (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
         }
     };
-    let mut child =
-        process::spawn(program.as_os_str(), &args, spec.cwd.as_deref(), spec.lineage.as_ref())?;
+    let mut child = process::spawn(program, &args, spec.cwd.as_deref(), spec.lineage.as_ref())?;
     match watch(&mut child, stdin_text, control) {
-        Ok(run_over) => Ok(Cli { child, parser, baseline_warning: warning, run_over }),
+        Ok(run_over) => {
+            Ok(Cli { child, cleanup: program.cleanup, parser, baseline_warning: warning, run_over })
+        }
         Err(err) => {
             // The exit watcher starts last, so we still own the unreaped process group.
-            if let Err(cleanup) =
-                process::signal_group(child.id(), libc::SIGKILL).and_then(|()| child.wait())
+            if let Err(cleanup) = process::signal_run(child.id(), libc::SIGKILL, program.cleanup)
+                .and_then(|()| child.wait())
             {
                 return Err(io::Error::other(format!("{err}; could not clean up CLI: {cleanup}")));
             }
@@ -320,8 +338,7 @@ fn receive_until(inbox: &Receiver<Msg>, until: Instant) -> Result<Msg, RecvTimeo
 
 struct Driver {
     child: Child,
-    /// The CLI leads its own process group, so its pid is the group id.
-    pgid: u32,
+    cleanup: bool,
     /// Set when the group id can no longer be trusted to be the CLI's: never signal then.
     group_lost: bool,
     parser: Box<dyn Parser>,
@@ -350,7 +367,7 @@ impl Driver {
         events: Sender<Event>,
     ) -> Driver {
         Driver {
-            pgid: cli.child.id(),
+            cleanup: cli.cleanup,
             group_lost: false,
             child: cli.child,
             parser: cli.parser,
@@ -372,9 +389,8 @@ impl Driver {
 
     fn run(mut self) {
         let stopped = self.pump_until_exit();
-        if stopped.is_some() {
-            // The leader is gone but not reaped, so the group id is still ours: sweep
-            // whatever it left behind. A run that ended by itself is never swept.
+        if stopped.is_some() && !self.cleanup {
+            // A supervised run already drained its descendants before exiting.
             self.signal(libc::SIGKILL);
         }
         let exit = self.child.wait();
@@ -446,7 +462,7 @@ impl Driver {
         if self.group_lost {
             return self.note("pneuma: the process group was not signalled: it may not be ours");
         }
-        if let Err(err) = process::signal_group(self.pgid, signal) {
+        if let Err(err) = process::signal_run(self.child.id(), signal, self.cleanup) {
             self.note(&format!("pneuma: could not signal the process group: {err}"));
         }
     }

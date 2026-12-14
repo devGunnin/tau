@@ -1,6 +1,8 @@
 //! Headless runs and the commands agents use to coordinate on their bus.
 mod client;
 mod ledger;
+#[cfg(target_os = "linux")]
+mod reaper;
 mod server;
 
 use std::env;
@@ -30,7 +32,7 @@ usage: pneuma run --engine claude-code|codex --model M --effort L [--cwd D]
                   [--detach [--after ID,ID]] PROMPT
        pneuma models | peers | send ID|parent TEXT | inbox [--wait [SECS]]
        pneuma wait ID... [--timeout SECS] | cancel ID
-       pneuma serve [--listen HOST:PORT] [--state FILE]
+       pneuma serve [--listen HOST:PORT] [--state FILE] [--cleanup tree]
 
 PROMPT - reads stdin. Foreground runs stream JSON lines. --detach prints the id.";
 
@@ -59,6 +61,13 @@ fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         Some("run") => run_command(&args[1..]),
+        #[cfg(target_os = "linux")]
+        Some("__reap") => {
+            return reaper::run(&args[1..]).unwrap_or_else(|err| {
+                eprintln!("pneuma: supervising CLI: {err}");
+                ExitCode::from(if err.kind() == io::ErrorKind::NotFound { 127 } else { 125 })
+            });
+        }
         Some("serve") => serve(&args[1..]),
         Some("inbox" | "send" | "peers" | "wait" | "cancel") => client::command(&args),
         _ => return usage_error("expected a command"),
@@ -72,15 +81,26 @@ fn main() -> ExitCode {
 fn serve(args: &[String]) -> Result<ExitCode, String> {
     let mut listen = "127.0.0.1:0";
     let mut state = None;
+    let mut cleanup = false;
     for pair in args.chunks(2) {
         match pair {
             [flag, value] if flag == "--listen" => listen = value,
             [flag, value] if flag == "--state" => state = Some(std::path::Path::new(value)),
-            _ => return Ok(usage_error("expected --listen HOST:PORT or --state FILE")),
+            #[cfg(target_os = "linux")]
+            [flag, value] if flag == "--cleanup" && value == "tree" => cleanup = true,
+            _ => {
+                return Ok(usage_error(
+                    "expected --listen HOST:PORT, --state FILE or --cleanup tree (Linux)",
+                ));
+            }
         }
     }
+    #[cfg(target_os = "linux")]
+    if cleanup {
+        reaper::check_procfs().map_err(|err| format!("tree cleanup unavailable: {err}"))?;
+    }
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|e| e.to_string())?;
-    let bus = server::start(listen, state)?;
+    let bus = server::start(listen, state, cleanup)?;
     debug_assert!(bus.url.starts_with("http://") && bus.url.contains("/#"));
     println!("{}", bus.url);
     signals.forever().next().expect("the signal iterator stays open");
@@ -130,7 +150,7 @@ fn run_command(args: &[String]) -> Result<ExitCode, String> {
         (Err(env::VarError::NotPresent), Some(index)) => {
             return detach_root(args, &job, index, stdin_prompt);
         }
-        (Err(env::VarError::NotPresent), None) => match server::start("127.0.0.1:0", None) {
+        (Err(env::VarError::NotPresent), None) => match server::start("127.0.0.1:0", None, false) {
             Ok(server) => server.url,
             Err(err) => return Ok(finish(&unstarted(Status::Failed, Some(err), started))),
         },

@@ -132,6 +132,12 @@ tree-child')
     sleep 20 &
     wait
     ;;
+  escape)
+    trap '' TERM
+    echo $$ > self.pid
+    setsid env -i sh -c 'echo $$ > grandchild.pid; sleep 20 & echo $! > leaf.pid; wait' &
+    wait
+    ;;
   stubborn)
     trap '' TERM
     init

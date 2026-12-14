@@ -151,11 +151,16 @@ run tree. Each engine has its own process group so cancelling a helper spares it
 siblings. Pneuma sends each affected group SIGTERM, then SIGKILL after 3 seconds.
 During the login check, the status command's process group gets SIGKILL immediately.
 `done` is still printed, also when the signal comes before the CLI was started: while the
-prompt is read or the login is checked. A process that moved itself to another group or
-session escapes.
+prompt is read or the login is checked. Closing stdout during a run cancels it when
+Pneuma next writes.
 
-Unmanaged background processes can outlive a clean engine exit. Closing stdout during
-a run cancels it when Pneuma next writes.
+By default a background process can outlive a clean exit, and changing groups or
+sessions can escape cancellation. On Linux, use `pneuma serve --cleanup tree` to
+run each login check and engine under its own child subreaper. Before reporting
+completion it kills and reaps remaining descendants, including those in new sessions.
+Each bus helper gets its own supervisor, so detached and queued helpers keep their
+usual lifetimes. This requires a local PID namespace view of `/proc` with
+`/proc/thread-self/children`. Killing the supervisor itself with SIGKILL bypasses cleanup.
 
 ## What Pneuma adds to a run
 

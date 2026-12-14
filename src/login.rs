@@ -55,7 +55,7 @@ impl From<io::Error> for Halt {
 /// a cloud provider in the CLI's own configuration would bill the run elsewhere.
 pub(crate) fn require_subscription(
     engine: Engine,
-    program: &Path,
+    program: &process::Program,
     cwd: Option<&Path>,
     stopped: &dyn Fn() -> Option<Status>,
 ) -> Result<(), Denied> {
@@ -72,6 +72,16 @@ pub(crate) fn require_subscription(
         Ok(report) => report,
         Err(problem) => return Err(refused(problem)),
     };
+    // Never copy login output into an error. The wrapper reports setup failures by exit code.
+    if program.cleanup {
+        match report.exit.code() {
+            Some(127) => return Err(Denied::NotStarted(io::ErrorKind::NotFound.into())),
+            Some(125) => {
+                return Err(Denied::NotStarted(io::Error::other("CLI supervision failed")));
+            }
+            _ => {}
+        }
+    }
     let problem = match engine {
         _ if !report.exit.success() => Some(format!("failed ({})", report.exit)),
         Engine::ClaudeCode => claude_problem(&report.stdout),
@@ -101,12 +111,12 @@ fn codex_problem(stdout: &str, stderr: &str) -> Option<String> {
 
 /// Runs the CLI's own status command. The inner error says why it gave no usable report.
 fn status_report(
-    program: &Path,
+    program: &process::Program,
     args: [&str; 2],
     cwd: Option<&Path>,
     stopped: &dyn Fn() -> Option<Status>,
 ) -> Result<Result<Report, String>, Denied> {
-    let mut child = process::command(program.as_os_str(), cwd)
+    let mut child = process::command(program, cwd)
         .args(args)
         .process_group(0)
         .stdin(Stdio::null())
@@ -119,7 +129,7 @@ fn status_report(
         Err(halt) => halt,
     };
     // Nothing of a command that was given up on outlives the check.
-    if let Err(err) = stop(&mut child) {
+    if let Err(err) = stop(&mut child, program.cleanup) {
         return Ok(Err(format!("could not be stopped: {err}")));
     }
     match halt {
@@ -188,11 +198,11 @@ fn read_some(stream: &mut Option<File>, text: &mut Vec<u8>) -> io::Result<()> {
 
 /// Kills the command's process group, unless the command has already been reaped: its
 /// group id is then no longer ours to signal.
-fn stop(child: &mut Child) -> io::Result<()> {
+fn stop(child: &mut Child, cleanup: bool) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
-    process::signal_group(child.id(), libc::SIGKILL)?;
+    process::signal_run(child.id(), libc::SIGKILL, cleanup)?;
     child.wait()?;
     Ok(())
 }

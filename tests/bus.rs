@@ -61,8 +61,13 @@ fn success(child: Child) -> String {
 
 impl Server {
     fn start(dir: &Path) -> Self {
+        Self::with_args(dir, &[])
+    }
+
+    fn with_args(dir: &Path, extra: &[&str]) -> Self {
         let process = command(dir)
             .args(["serve", "--listen", "127.0.0.1:0", "--state", "ledger"])
+            .args(extra)
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
@@ -389,4 +394,46 @@ fn stopping_the_server_stops_engines_and_preserves_pending_jobs_for_replay() {
     let results = values(&restarted.call(&dir, &["wait", "running", "next"]));
     assert_eq!(results[0]["status"], "cancelled");
     assert_eq!(results[1]["status"], "blocked");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_cleanup_drains_login_and_engine_before_wait_returns() {
+    let dir = scratch("bus-cleanup");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    fs::write(dir.join("login"), "helper").unwrap();
+    bus.run(&dir, "worker", &[], "linger");
+    let result = values(&bus.call(&dir, &["wait", "worker"]));
+    assert_eq!(result[0]["status"], "ok", "{result:?}");
+    assert_eq!(result[0]["final_text"], "reply: linger");
+    for name in ["helper.pid", "grandchild.pid"] {
+        let pid = common::recorded_pid(&dir, name);
+        assert!(!common::is_alive(pid), "{name} still running ({pid})");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_cleanup_survives_forced_stop_and_server_death() {
+    for stop in ["cancel", "crash"] {
+        let dir = scratch(&format!("bus-cleanup-{stop}"));
+        let mut bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+        bus.run(&dir, "worker", &[], "escape");
+        let leader = common::recorded_pid(&dir, "self.pid");
+        let child = common::recorded_pid(&dir, "grandchild.pid");
+        let leaf = common::recorded_pid(&dir, "leaf.pid");
+        assert!(common::is_alive(leader) && common::is_alive(child) && common::is_alive(leaf));
+        if stop == "cancel" {
+            bus.call(&dir, &["cancel", "worker"]);
+            let result = values(&bus.call(&dir, &["wait", "worker"]));
+            assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+        } else {
+            bus.process.kill().unwrap();
+            bus.process.wait().unwrap();
+            wait_until(|| !common::is_alive(leaf));
+        }
+        for pid in [leader, child, leaf] {
+            assert!(!common::is_alive(pid), "{stop} left {pid} running");
+        }
+    }
 }

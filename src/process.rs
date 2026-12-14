@@ -2,11 +2,10 @@
 //! and waiting for a pipe without committing to a blocking read.
 
 use std::env;
-use std::ffi::OsStr;
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -23,9 +22,20 @@ const NON_SUBSCRIPTION_VARS: [&str; 7] = [
     "CODEX_API_KEY",
 ];
 
+pub(crate) struct Program {
+    pub path: PathBuf,
+    pub cleanup: bool,
+}
+
 /// The CLI with the environment every Pneuma invocation of it gets.
-pub(crate) fn command(program: &OsStr, cwd: Option<&Path>) -> Command {
-    let mut command = Command::new(program);
+pub(crate) fn command(program: &Program, cwd: Option<&Path>) -> Command {
+    let mut command = if program.cleanup {
+        let mut wrapper = Command::new("/proc/self/exe");
+        wrapper.arg("__reap").arg(&program.path);
+        wrapper
+    } else {
+        Command::new(&program.path)
+    };
     for var in NON_SUBSCRIPTION_VARS {
         command.env_remove(var);
     }
@@ -35,10 +45,16 @@ pub(crate) fn command(program: &OsStr, cwd: Option<&Path>) -> Command {
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id();
+        let on_death = if program.cleanup { libc::SIGUSR1 } else { libc::SIGKILL };
         // The launching thread lives until waitid. Only async-signal-safe calls after fork.
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                if on_death == libc::SIGUSR1
+                    && libc::signal(on_death, libc::SIG_DFL) == libc::SIG_ERR
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, on_death) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::getppid() as u32 != parent {
@@ -53,7 +69,7 @@ pub(crate) fn command(program: &OsStr, cwd: Option<&Path>) -> Command {
 
 /// Starts the CLI as the leader of a new process group, with all three streams piped.
 pub(crate) fn spawn(
-    program: &OsStr,
+    program: &Program,
     args: &[String],
     cwd: Option<&Path>,
     lineage: Option<&Lineage>,
@@ -90,13 +106,15 @@ pub(crate) fn spawn(
         .spawn()
 }
 
-/// Sends `signal` to every process in the group; a group that is already gone is fine.
-pub(crate) fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
+/// The supervisor forwards TERM and handles a forced stop without dying before its children.
+pub(crate) fn signal_run(pgid: u32, signal: libc::c_int, cleanup: bool) -> io::Result<()> {
     // Group 0 is our own and -1 is every process we may signal: never either.
     assert!(pgid > 1, "refusing to signal process group {pgid}");
     let pgid = libc::pid_t::try_from(pgid).expect("a pid fits pid_t");
+    let pid = if cleanup { pgid } else { -pgid };
+    let signal = if cleanup && signal == libc::SIGKILL { libc::SIGUSR1 } else { signal };
     // SAFETY: kill takes plain integers and touches no memory of ours.
-    let rc = unsafe { libc::kill(-pgid, signal) };
+    let rc = unsafe { libc::kill(pid, signal) };
     if rc == 0 {
         return Ok(());
     }
