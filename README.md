@@ -63,7 +63,7 @@ Use `tau peers` to find runs and `tau send parent "update"` to reply. `tau inbox
 consumes unread JSON lines. `inbox --wait [SECS]` and `wait ID... [--timeout SECS]` wait
 indefinitely unless given seconds. An expired inbox wait prints nothing. An expired run
 wait exits nonzero and leaves the runs alone. Parents receive completion messages.
-Claude Code also checks the inbox after tool calls. Codex and agy can check it between steps.
+Claude Code and Codex also check the inbox after tool calls. agy can check it between steps.
 
 `--detach` prints the id immediately. `--after` takes comma-separated ids. Work stays
 `pending` until all those engines succeed, or becomes `blocked` if any fails.
@@ -212,7 +212,8 @@ it also gets a list of optional helper and messaging commands.
 Codex and agy. A resumed session skips the preamble.
 
 The CLIs' own configuration (CLAUDE.md, AGENTS.md, hooks, MCP servers, plugins) applies
-as it would in a terminal. Tau does not touch it.
+as it would in a terminal. Tau does not touch it. On a bus, Tau adds its inbox hook, and
+Codex then skips its hook trust review, so enabled Codex hooks run as Claude Code's do.
 
 ## Library
 
