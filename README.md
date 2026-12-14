@@ -120,9 +120,9 @@ Foreground runs print one JSON object per line on stdout, ending with `done`.
 | `cancelled` | 130 | Pneuma received SIGINT, SIGTERM or SIGHUP and stopped the run. |
 
 When one engine process completes several turns, `final_text` keeps their nonempty reports
-in order, separated by a blank line. Consecutive identical reports appear once. A later
-failure sets the run status and error while keeping the reports already delivered.
-If no turn supplied a report, `final_text` holds the last streamed message.
+in order, separated by a blank line. A later failure sets the run status and error while
+keeping the reports already delivered. If no turn supplied a report, `final_text` holds the
+last streamed message.
 
 A bad run command line exits 2 with a message on stderr and prints no JSON.
 

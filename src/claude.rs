@@ -41,7 +41,6 @@ pub(crate) struct Claude {
     /// Kept across results so a repeated message block contributes only its change.
     by_message: HashMap<String, Tokens>,
     checkpoint: Tokens,
-    last_result_uuid: Option<String>,
     running: Tokens,
     cost_usd: Option<f64>,
     turns: TurnResults,
@@ -97,11 +96,6 @@ impl Claude {
     }
 
     fn result(&mut self, line: &Value, events: &mut Vec<Event>) {
-        let uuid = line["uuid"].as_str().filter(|id| !id.is_empty());
-        if uuid.is_some() && uuid == self.last_result_uuid.as_deref() {
-            return;
-        }
-        self.last_result_uuid = uuid.map(str::to_owned);
         let text = line["result"].as_str().unwrap_or_default();
         if line["is_error"].as_bool() == Some(true) {
             let subtype = line["subtype"].as_str().unwrap_or("error");

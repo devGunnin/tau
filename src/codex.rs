@@ -311,11 +311,8 @@ impl Codex {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "agent_message" if completed => {
-                let text = item["text"].as_str().unwrap_or_default();
-                if item["phase"] != "commentary" && !text.trim().is_empty() {
-                    self.turn_report = text.into();
-                }
-                events.push(Event::Text { text: text.into() });
+                self.turn_report = item["text"].as_str().unwrap_or_default().into();
+                events.push(Event::Text { text: self.turn_report.clone() });
             }
             "agent_message" | "reasoning" | "todo_list" | "error" | "" => {}
             _ => {

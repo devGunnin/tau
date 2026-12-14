@@ -14,7 +14,7 @@ fn replay(test: &str, engine: &str, records: &[&str]) -> Command {
 
 #[test]
 fn claude_reports_and_live_usage_survive_later_results() {
-    let first = r#"{"type":"result","uuid":"result-1","result":"Delivered","usage":{"output_tokens":20},"total_cost_usd":0.25}"#;
+    let first = r#"{"type":"result","result":"Delivered","usage":{"output_tokens":20},"total_cost_usd":0.25}"#;
     let message = r#"{"type":"assistant","message":{"id":"b","usage":{"output_tokens":3}}}"#;
     let update = r#"{"type":"assistant","message":{"id":"b","usage":{"output_tokens":5}}}"#;
     let nested =
@@ -22,7 +22,7 @@ fn claude_reports_and_live_usage_survive_later_results() {
     let second =
         r#"{"type":"result","result":"Checked","usage":{"output_tokens":6},"total_cost_usd":0.5}"#;
     let failed = r#"{"type":"result","is_error":true,"result":"Limit reached"}"#;
-    let mut records = vec![first, message, first, message, update, nested, second];
+    let mut records = vec![first, message, message, update, nested, second];
     for fail in [false, true] {
         if fail {
             records.push(failed);
@@ -77,12 +77,12 @@ fn a_client_can_cancel_on_live_usage_between_claude_results() {
 
 #[test]
 fn codex_preserves_completed_reports_and_streams_each_turns_snapshot() {
-    let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Delivered","phase":"final_answer"}}"#;
-    let commentary = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Checking","phase":"commentary"}}"#;
+    let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Delivered"}}"#;
+    let progress = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Checking"}}"#;
     let first = r#"{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":2}}"#;
     let follow_up = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Fixed a follow-up issue"}}"#;
     let second = r#"{"type":"turn.completed","usage":{"input_tokens":35,"output_tokens":4}}"#;
-    let records = [answer, commentary, first, r#"{"type":"turn.started"}"#, follow_up, second];
+    let records = [progress, answer, first, r#"{"type":"turn.started"}"#, follow_up, second];
     let output = replay("cli-codex-reports", "codex", &records).output().unwrap();
     let usage: Vec<_> = events(&output)
         .into_iter()
