@@ -119,6 +119,11 @@ Foreground runs print one JSON object per line on stdout, ending with `done`.
 | `timed_out` | 124 | `--time-limit` passed and Pneuma stopped the run. |
 | `cancelled` | 130 | Pneuma received SIGINT, SIGTERM or SIGHUP and stopped the run. |
 
+When one engine process completes several turns, `final_text` keeps their nonempty reports
+in order, separated by a blank line. Consecutive identical reports appear once. A later
+failure sets the run status and error while keeping the reports already delivered.
+If no turn supplied a report, `final_text` holds the last streamed message.
+
 A bad run command line exits 2 with a message on stderr and prints no JSON.
 
 `timed_out` and `cancelled` say that Pneuma stopped the process. `final_text`, `tokens` and
@@ -128,15 +133,16 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
 
 - `tokens` holds `input`, `output`, `cache_read` and `cache_write`. The four are disjoint:
   `input` excludes cached tokens, and their sum is the run's total.
-- `tokens` and `cost_usd` cover this run only, also for a resumed session.
+- Claude Code can include earlier turns of a resumed session in its model totals and price.
 - The CLI includes `id`, `parent`, `engine`, `model`, `effort` and direct `children` ids.
   `total_tokens` sums all four counts across this run and descendants. `total_cost_usd`
   sums reported costs only and is null when none are known.
 - `cost_usd` is the figure Claude Code reports (its list-price equivalent, not a charge on a
   subscription). It is `null` for Codex, which reports none, and for a Claude Code run that
   was stopped before its result.
-- Claude Code: totals come from the final result and include subagents. Until then, and for
-  a stopped run, they are the sum of the messages seen, which undercounts output a little.
+- Claude Code streams changes in usage per assistant message ID, including between results.
+  Each result reconciles the counters against all-model totals where available, then against
+  that turn’s usage. Between results, the last reported cost accompanies the live token estimate.
 - Codex prints a session's lifetime usage, and only when a turn completes. Pneuma reads the
   session's record under `$CODEX_HOME/sessions` (default `~/.codex`) to subtract earlier
   runs and recover counts when the CLI omits usage or stops early. If the record is

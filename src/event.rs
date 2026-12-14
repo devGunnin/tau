@@ -16,21 +16,20 @@ impl Tokens {
         self.input + self.output + self.cache_read + self.cache_write
     }
 
-    pub(crate) fn plus(&self, more: &Tokens) -> Tokens {
-        Tokens {
-            input: self.input + more.input,
-            output: self.output + more.output,
-            cache_read: self.cache_read + more.cache_read,
-            cache_write: self.cache_write + more.cache_write,
-        }
-    }
-
-    pub(crate) fn saturating_sub(&self, earlier: &Tokens) -> Tokens {
-        Tokens {
-            input: self.input.saturating_sub(earlier.input),
-            output: self.output.saturating_sub(earlier.output),
-            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
-            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+    pub(crate) fn revise_message(self, previous: Self, current: Self) -> Self {
+        // A result can correct the total below an earlier message estimate. Apply only the change.
+        let revise = |total: u64, before: u64, after: u64| {
+            if after >= before {
+                total.saturating_add(after - before)
+            } else {
+                total.saturating_sub(before - after)
+            }
+        };
+        Self {
+            input: revise(self.input, previous.input, current.input),
+            output: revise(self.output, previous.output, current.output),
+            cache_read: revise(self.cache_read, previous.cache_read, current.cache_read),
+            cache_write: revise(self.cache_write, previous.cache_write, current.cache_write),
         }
     }
 }
@@ -49,10 +48,10 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Done {
     pub status: Status,
-    /// The agent's final message, or its last message when the run was cut short.
+    /// Completed turn reports in order, or the last streamed message if no report arrived.
     pub final_text: String,
     pub tokens: Tokens,
-    /// As reported by the CLI; `None` when it reports none (Codex, or a run cut short).
+    /// The latest cost reported by the CLI, if available.
     pub cost_usd: Option<f64>,
     pub seconds: f64,
     /// Pass to `RunSpec::resume` to continue this conversation.

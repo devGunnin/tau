@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::claude::{SUMMARY_CHARS, shorten};
 use crate::event::{Event, Tokens};
-use crate::run::{Parser, Verdict};
+use crate::run::{Parser, TurnResults, Verdict};
 use crate::spec::RunSpec;
 
 /// Arguments for a headless run; `-` makes Codex read the prompt from stdin.
@@ -229,9 +229,11 @@ pub(crate) struct Codex {
     /// Codex reports a session's lifetime usage; this is the part from before this run.
     baseline: Snapshot,
     announced: HashSet<String>,
-    reported: Option<Snapshot>,
-    last_text: String,
-    verdict: Option<Verdict>,
+    /// Counts printed on stdout can be partial or absent in a later turn.
+    latest: Snapshot,
+    turn_usage: Option<Snapshot>,
+    turn_report: String,
+    turns: TurnResults,
     /// The last `error` line: fatal only if no turn completes after it.
     error: Option<Verdict>,
 }
@@ -248,32 +250,44 @@ impl Parser for Codex {
             "item.started" | "item.completed" => {
                 self.item(&line["item"], kind == "item.completed", &mut events);
             }
-            "turn.completed" => {
-                if let Some(update) = Snapshot::read(&line["usage"]) {
-                    let total = update.fill_missing(self.reported.unwrap_or_default());
-                    self.reported = Some(total);
-                    events
-                        .push(Event::Usage { tokens: total.since(self.baseline), cost_usd: None });
-                }
-                self.verdict = Some(Ok(self.last_text.clone()));
+            "turn.started" => {
+                self.turns.verdict = None;
+                self.turn_report.clear();
+                self.turn_usage = None;
             }
-            "turn.failed" => self.verdict = Some(Err(message_of(&line["error"]))),
+            "turn.completed" => {
+                self.turn_usage = Snapshot::read(&line["usage"]);
+                if let Some(update) = self.turn_usage {
+                    self.latest = update.fill_missing(self.latest);
+                    events.push(Event::Usage {
+                        tokens: self.latest.since(self.baseline),
+                        cost_usd: None,
+                    });
+                }
+                self.error = None;
+                self.turns.success(std::mem::take(&mut self.turn_report));
+            }
+            "turn.failed" => self.turns.verdict = Some(Err(message_of(&line["error"]))),
             "error" => self.error = Some(Err(message_of(line))),
             _ => {}
         }
         events
     }
 
+    fn turns(&self) -> &TurnResults {
+        &self.turns
+    }
+
     fn verdict(&self) -> Option<&Verdict> {
-        self.verdict.as_ref().or(self.error.as_ref())
+        self.turns.verdict.as_ref().or(self.error.as_ref())
     }
 
     /// Use the session record when Codex did not print its usage.
     fn late_usage(&self, session: Option<&str>) -> Result<Option<Tokens>, String> {
-        if self.reported.is_some_and(|counts| counts.complete() || session.is_none()) {
+        if self.turn_usage.is_some_and(|counts| counts.complete() || session.is_none()) {
             return Ok(None);
         }
-        let completed = matches!(self.verdict, Some(Ok(_)));
+        let completed = matches!(self.turns.verdict, Some(Ok(())));
         let Some(session) = session else {
             return if completed {
                 Err("codex reported neither usage nor a session ID: this run's tokens are unknown"
@@ -283,10 +297,11 @@ impl Parser for Codex {
             };
         };
         let run = if completed { "completed" } else { "unfinished" };
-        let missing = if self.reported.is_some() { "incomplete" } else { "unknown" };
+        let missing = if self.latest != Snapshot::default() { "incomplete" } else { "unknown" };
         let recorded = session_total(session)
             .map_err(|problem| format!("{problem}: this {run} run's tokens are {missing}"))?;
-        let total = self.reported.unwrap_or_default().fill_missing(recorded);
+        let total =
+            self.turn_usage.unwrap_or_default().fill_missing(recorded).fill_missing(self.latest);
         Ok(Some(total.since(self.baseline)))
     }
 }
@@ -296,8 +311,11 @@ impl Codex {
         let kind = item["type"].as_str().unwrap_or_default();
         match kind {
             "agent_message" if completed => {
-                self.last_text = item["text"].as_str().unwrap_or_default().into();
-                events.push(Event::Text { text: self.last_text.clone() });
+                let text = item["text"].as_str().unwrap_or_default();
+                if item["phase"] != "commentary" && !text.trim().is_empty() {
+                    self.turn_report = text.into();
+                }
+                events.push(Event::Text { text: text.into() });
             }
             "agent_message" | "reasoning" | "todo_list" | "error" | "" => {}
             _ => {
@@ -397,7 +415,7 @@ mod tests {
         let end = parser.feed(&json!({"type": "turn.completed", "usage": usage}));
         let tokens = Tokens { input: 3657, output: 45, cache_read: 26368, cache_write: 0 };
         assert_eq!(end, [Event::Usage { tokens, cost_usd: None }]);
-        assert_eq!(parser.verdict(), Some(&Ok("done".to_string())));
+        assert_eq!(parser.verdict(), Some(&Ok(())));
     }
 
     #[test]
@@ -406,7 +424,7 @@ mod tests {
         parser.feed(&json!({"type": "error", "message": "reconnecting"}));
         assert_eq!(parser.verdict(), Some(&Err("reconnecting".to_string())));
         parser.feed(&json!({"type": "turn.completed", "usage": {}}));
-        assert_eq!(parser.verdict(), Some(&Ok(String::new())));
+        assert_eq!(parser.verdict(), Some(&Ok(())));
         parser.feed(&json!({"type": "turn.failed", "error": {"message": "usage limit"}}));
         assert_eq!(parser.verdict(), Some(&Err("usage limit".to_string())));
     }
@@ -415,13 +433,13 @@ mod tests {
     fn a_completed_turn_without_counters_leaves_usage_for_the_rollout() {
         let mut parser = Codex::default();
         let end = parser.feed(&json!({"type": "turn.completed", "usage": {}}));
-        assert_eq!(parser.verdict(), Some(&Ok(String::new())));
+        assert_eq!(parser.verdict(), Some(&Ok(())));
         assert!(end.is_empty());
-        assert!(parser.reported.is_none());
+        assert!(parser.turn_usage.is_none());
         assert!(parser.late_usage(None).unwrap_err().ends_with("this run's tokens are unknown"));
         let zero = parser.feed(&json!({"type": "turn.completed", "usage": {"input_tokens": 0}}));
         assert_eq!(zero, [Event::Usage { tokens: Tokens::default(), cost_usd: None }]);
-        assert!(parser.reported.is_some());
+        assert!(parser.turn_usage.is_some());
         assert_eq!(parser.late_usage(None).unwrap(), None);
     }
 

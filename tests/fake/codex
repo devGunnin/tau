@@ -47,6 +47,9 @@ printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"
 echo '{"type":"turn.started"}'
 
 case $mode in
+  replay)
+    exec cat replay.jsonl
+    ;;
   tree-child)
     env | grep '^PNEUMA_' > env.txt
     pneuma send parent ping || exit 9

@@ -1,6 +1,8 @@
 //! The `pneuma` binary against fake CLIs found on `PATH`: no model is called.
 
 mod common;
+#[path = "cli/results.rs"]
+mod results;
 
 use std::env;
 use std::fs;
