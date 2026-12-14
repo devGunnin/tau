@@ -1,0 +1,283 @@
+use super::{Server, common, scratch, values, wait_until};
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
+
+#[test]
+fn tree_cleanup_drains_login_and_engine_before_wait_returns() {
+    let dir = scratch("bus-cleanup");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    fs::write(dir.join("login"), "helper").unwrap();
+    bus.run(&dir, "worker", &[], "linger");
+    let result = values(&bus.call(&dir, &["wait", "worker"]));
+    assert_eq!(result[0]["status"], "ok", "{result:?}");
+    assert_eq!(result[0]["final_text"], "reply: linger");
+    for name in ["login-supervisor.pid", "status.pid", "helper.pid", "grandchild.pid"] {
+        let pid = common::recorded_pid(&dir, name);
+        assert!(!common::is_alive(pid), "{name} still running ({pid})");
+    }
+}
+
+#[test]
+fn tree_cleanup_survives_forced_stop_and_server_death() {
+    for stop in ["cancel", "crash"] {
+        let dir = scratch(&format!("bus-cleanup-{stop}"));
+        let mut bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+        bus.run(&dir, "worker", &[], "escape");
+        let leader = common::recorded_pid(&dir, "self.pid");
+        let child = common::recorded_pid(&dir, "grandchild.pid");
+        let leaf = common::recorded_pid(&dir, "leaf.pid");
+        assert!(common::is_alive(leader) && common::is_alive(child) && common::is_alive(leaf));
+        if stop == "cancel" {
+            bus.call(&dir, &["cancel", "worker"]);
+            let result = values(&bus.call(&dir, &["wait", "worker"]));
+            assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+        } else {
+            bus.process.kill().unwrap();
+            bus.process.wait().unwrap();
+            wait_until(|| !common::is_alive(leaf));
+        }
+        for pid in [leader, child, leaf] {
+            assert!(!common::is_alive(pid), "{stop} left {pid} running");
+        }
+    }
+}
+
+/// The supervisor, CLI and children of a fake `detach-*` run.
+fn detached(dir: &Path) -> [u32; 5] {
+    ["supervisor.pid", "self.pid", "group.pid", "session.pid", "leaf.pid"]
+        .map(|name| common::recorded_pid(dir, name))
+}
+
+fn assert_gone(pids: &[u32]) {
+    for &pid in pids {
+        assert!(pid > 1, "invalid fixture PID {pid}");
+        assert!(!common::is_alive(pid), "fixture PID {pid} survived completion");
+    }
+}
+
+fn session(pid: u32) -> u32 {
+    assert!(pid > 1, "invalid fixture PID {pid}");
+    let sid = unsafe { libc::getsid(pid.try_into().unwrap()) };
+    assert!(sid > 0, "getsid({pid}): {}", std::io::Error::last_os_error());
+    sid as u32
+}
+
+#[test]
+fn tree_cleanup_gives_each_cli_its_own_session() {
+    let dir = scratch("bus-private-session");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    fs::write(dir.join("login"), "gated").unwrap();
+    bus.run(&dir, "worker", &[], "detach-hang");
+    let login = common::recorded_pid(&dir, "status.pid");
+    let login_supervisor = common::recorded_pid(&dir, "login-supervisor.pid");
+    let server_sid = session(bus.process.id());
+    let login_sid = session(login);
+    fs::write(dir.join("continue-login"), "").unwrap();
+    let started = detached(&dir);
+    let engine = started[1];
+    let engine_sid = session(engine);
+    bus.call(&dir, &["cancel", "worker"]);
+    let result = values(&bus.call(&dir, &["wait", "worker", "--timeout", "5"]));
+    assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+    assert_gone(&[login, login_supervisor]);
+    assert_gone(&started);
+
+    assert_eq!([login_sid, engine_sid], [login, engine], "login and engine session leaders");
+    assert_ne!(login_sid, server_sid, "login CLI shares the server session");
+    assert_ne!(engine_sid, server_sid, "engine CLI shares the server session");
+}
+
+#[test]
+fn tree_cleanup_reaps_the_engine_supervisor_at_the_time_limit() {
+    let dir = scratch("bus-cleanup-time-limit");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &["--time-limit", "1.5"], "detach-hang");
+    let started = detached(&dir);
+    let result = values(&bus.call(&dir, &["wait", "worker", "--timeout", "5"]));
+    assert_eq!(result[0]["status"], "timed_out", "{result:?}");
+    assert_eq!(result[0]["error"], "time limit of 1.5s reached");
+    assert_gone(&started);
+}
+
+#[test]
+fn tree_cleanup_reaps_login_when_cancelled_or_timed_out() {
+    for (stop, status) in [("cancel", "cancelled"), ("timeout", "timed_out")] {
+        let dir = scratch(&format!("bus-cleanup-login-{stop}"));
+        let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+        fs::write(dir.join("login"), "slow").unwrap();
+        let extra = if stop == "timeout" { &["--time-limit", "1.5"][..] } else { &[] };
+        bus.run(&dir, "worker", extra, "should not run");
+        let started = ["login-supervisor.pid", "status.pid", "helper.pid"]
+            .map(|name| common::recorded_pid(&dir, name));
+        if stop == "cancel" {
+            bus.call(&dir, &["cancel", "worker"]);
+        }
+        let result = values(&bus.call(&dir, &["wait", "worker", "--timeout", "5"]));
+        assert_eq!(result[0]["status"], status, "{result:?}");
+        if stop == "timeout" {
+            assert_eq!(result[0]["error"], "time limit of 1.5s reached");
+        } else {
+            assert!(result[0]["error"].is_null(), "{result:?}");
+        }
+        assert!(!dir.join("args.txt").exists(), "engine started during {stop}");
+        assert_gone(&started);
+    }
+}
+
+#[test]
+fn tree_cleanup_reports_raw_login_exit_codes_without_login_data() {
+    let dir = scratch("bus-cleanup-login-exit");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    let errors = [125, 127].map(|code| {
+        let id = format!("exit-{code}");
+        let work = dir.join(&id);
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("login"), &id).unwrap();
+        bus.run(&dir, &id, &["--cwd", &id], "should not run");
+        let reply = bus.call(&dir, &["wait", &id, "--timeout", "5"]);
+        let result = values(&reply);
+        assert_eq!(result[0]["status"], "failed", "{result:?}");
+        assert!(!work.join("args.txt").exists(), "engine ran after login exited {code}");
+        let ledger = fs::read_to_string(dir.join("ledger")).unwrap();
+        for private in ["someone@example.com", "diagnostics that are not part of the report"] {
+            assert!(!reply.contains(private), "login output leaked in wait: {reply}");
+            assert!(!ledger.contains(private), "login output leaked in the ledger: {ledger}");
+        }
+        let started =
+            ["login-supervisor.pid", "status.pid"].map(|name| common::recorded_pid(&work, name));
+        assert_gone(&started);
+        result[0]["error"].as_str().unwrap().to_owned()
+    });
+    for (code, error) in [125, 127].into_iter().zip(&errors) {
+        assert!(error.starts_with("refused to run: `claude auth status`"), "{errors:?}");
+        assert!(error.contains(&format!("exit status: {code}")), "{errors:?}");
+    }
+}
+
+struct ResumeSupervisor(OwnedFd);
+
+impl ResumeSupervisor {
+    fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
+        assert!(matches!(signal, libc::SIGSTOP | libc::SIGCONT));
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        assert!(matches!(rc, 0 | -1));
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    fn exited(&self) -> bool {
+        let mut watch = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut watch, 1, 0) };
+        assert!(matches!(rc, 0 | 1), "pidfd poll: {}", std::io::Error::last_os_error());
+        assert_eq!(watch.revents & (libc::POLLERR | libc::POLLNVAL), 0);
+        watch.revents & libc::POLLIN != 0
+    }
+}
+
+impl Drop for ResumeSupervisor {
+    fn drop(&mut self) {
+        if let Err(err) = self.signal(libc::SIGCONT) {
+            assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "could not resume supervisor: {err}");
+        }
+    }
+}
+
+fn stop_supervisor(dir: &Path, bus: &Server, pid: u32) -> Option<ResumeSupervisor> {
+    assert!(pid > 1 && pid != bus.process.id(), "invalid supervisor PID {pid}");
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if pidfd == -1 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            eprintln!("skipping the paused-supervisor check: this kernel lacks pidfd_open");
+            return None;
+        }
+        panic!("pidfd_open({pid}): {err}");
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd.try_into().unwrap()) };
+    let proc = Path::new("/proc").join(pid.to_string());
+    let status = fs::read_to_string(proc.join("status")).unwrap();
+    let parent = bus.process.id().to_string();
+    assert!(status.lines().any(|line| line.split_whitespace().eq(["PPid:", &parent])));
+    assert_eq!(fs::read_link(proc.join("cwd")).unwrap(), dir.canonicalize().unwrap());
+
+    // Retain the pidfd so a failed bounded wait can resume this process during unwinding.
+    let resume = ResumeSupervisor(pidfd);
+    resume.signal(libc::SIGSTOP).unwrap();
+    wait_until(|| {
+        let status = fs::read_to_string(proc.join("status")).unwrap();
+        status.lines().any(|line| line.split_whitespace().take(2).eq(["State:", "T"]))
+    });
+    Some(resume)
+}
+
+#[test]
+fn tree_cleanup_cancels_even_with_a_stopped_supervisor() {
+    let dir = scratch("bus-cleanup-stopped-cancel");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &[], "detach-hang");
+    let started = detached(&dir);
+    let _resume = stop_supervisor(&dir, &bus, started[0]);
+    bus.call(&dir, &["cancel", "worker"]);
+    let result = values(&bus.call(&dir, &["wait", "worker", "--timeout", "5"]));
+    assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+    assert!(result[0]["error"].is_null(), "{result:?}");
+    assert_gone(&started);
+}
+
+#[test]
+fn tree_cleanup_survives_server_death_with_a_stopped_supervisor() {
+    let dir = scratch("bus-cleanup-stopped-crash");
+    let mut bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &[], "detach-hang");
+    let started = detached(&dir);
+    let resume = stop_supervisor(&dir, &bus, started[0]);
+    bus.process.kill().unwrap();
+    wait_until(|| bus.process.try_wait().unwrap().is_some());
+    if let Some(resume) = resume {
+        wait_until(|| resume.exited());
+    } else {
+        wait_until(|| !common::is_alive(started[4]));
+    }
+    assert_gone(&started[1..]);
+}
+
+#[test]
+fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
+    let dir = scratch("bus-cleanup-outcomes");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    for engine in ["claude-code", "codex"] {
+        let bystander = format!("{engine}-bystander");
+        bus.run_on(&dir, &bystander, engine, "detach-hang");
+        let kept = detached(&dir.join(&bystander));
+        for (outcome, status) in [("ok", "ok"), ("fail", "failed"), ("hang", "cancelled")] {
+            let id = format!("{engine}-{outcome}");
+            bus.run_on(&dir, &id, engine, &format!("detach-{outcome}"));
+            let started = detached(&dir.join(&id));
+            if outcome == "hang" {
+                bus.call(&dir, &["cancel", &id]);
+            }
+            let result = values(&bus.call(&dir, &["wait", &id]));
+            assert_eq!(result[0]["status"], status, "{result:?}");
+            for pid in started {
+                assert!(!common::is_alive(pid), "{id} left {pid} running");
+            }
+            for &pid in &kept {
+                assert!(common::is_alive(pid), "{id} took {bystander}'s {pid} with it");
+            }
+        }
+        bus.call(&dir, &["cancel", &bystander]);
+        let result = values(&bus.call(&dir, &["wait", &bystander]));
+        assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+        for pid in kept {
+            assert!(!common::is_alive(pid), "{bystander} left {pid} running");
+        }
+    }
+}

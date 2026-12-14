@@ -40,9 +40,21 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_CANCELLED: u8 = 130;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
     let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     assert_ne!(previous, libc::SIG_ERR, "SIGCHLD can always be reset");
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    #[cfg(target_os = "linux")]
+    if command.as_deref() == Some(std::ffi::OsStr::new("__reap")) {
+        return reaper::run(args).unwrap_or_else(|err| {
+            eprintln!("pneuma: supervising CLI: {err}");
+            ExitCode::from(125)
+        });
+    }
+    let args = command.into_iter().chain(args).map(|arg| arg.into_string()).collect();
+    let Ok(args): Result<Vec<_>, _> = args else {
+        return usage_error("arguments must be valid UTF-8");
+    };
     let result = match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("pneuma {}", env!("CARGO_PKG_VERSION"));
@@ -61,13 +73,6 @@ fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         Some("run") => run_command(&args[1..]),
-        #[cfg(target_os = "linux")]
-        Some("__reap") => {
-            return reaper::run(&args[1..]).unwrap_or_else(|err| {
-                eprintln!("pneuma: supervising CLI: {err}");
-                ExitCode::from(if err.kind() == io::ErrorKind::NotFound { 127 } else { 125 })
-            });
-        }
         Some("serve") => serve(&args[1..]),
         Some("inbox" | "send" | "peers" | "wait" | "cancel") => client::command(&args),
         _ => return usage_error("expected a command"),
@@ -80,7 +85,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn tree_cleanup_available() -> io::Result<()> {
-    reaper::check_procfs()
+    reaper::check_available()
 }
 
 #[cfg(not(target_os = "linux"))]

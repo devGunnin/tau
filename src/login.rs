@@ -3,7 +3,6 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -29,7 +28,7 @@ pub(crate) enum Denied {
     /// The CLI could not be started at all, most often because it is not installed.
     NotStarted(io::Error),
     /// The run was cancelled or reached its time limit during the check.
-    Stopped(Status),
+    Stopped(Status, Option<String>),
 }
 
 struct Report {
@@ -72,16 +71,6 @@ pub(crate) fn require_subscription(
         Ok(report) => report,
         Err(problem) => return Err(refused(problem)),
     };
-    // Never copy login output into an error. The wrapper reports setup failures by exit code.
-    if program.cleanup {
-        match report.exit.code() {
-            Some(127) => return Err(Denied::NotStarted(io::ErrorKind::NotFound.into())),
-            Some(125) => {
-                return Err(Denied::NotStarted(io::Error::other("CLI supervision failed")));
-            }
-            _ => {}
-        }
-    }
     let problem = match engine {
         _ if !report.exit.success() => Some(format!("failed ({})", report.exit)),
         Engine::ClaudeCode => claude_problem(&report.stdout),
@@ -116,27 +105,28 @@ fn status_report(
     cwd: Option<&Path>,
     stopped: &dyn Fn() -> Option<Status>,
 ) -> Result<Result<Report, String>, Denied> {
-    let mut child = process::command(program, cwd)
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Denied::NotStarted)?;
-    let halt = match follow(&mut child, stopped) {
-        Ok(report) => return Ok(Ok(report)),
+    let mut launch =
+        process::spawn(program, &args, cwd, None, Stdio::null()).map_err(Denied::NotStarted)?;
+    let halt = match follow(&mut launch.child, stopped) {
+        Ok(report) => {
+            launch.wait().map_err(Denied::NotStarted)?;
+            return Ok(Ok(report));
+        }
         Err(halt) => halt,
     };
-    // Nothing of a command that was given up on outlives the check.
-    if let Err(err) = stop(&mut child, program.cleanup) {
-        return Ok(Err(format!("could not be stopped: {err}")));
-    }
-    match halt {
-        Halt::Stopped(status) => Err(Denied::Stopped(status)),
-        Halt::TimedOut => Ok(Err(format!("gave no answer in {CHECK_LIMIT:?}"))),
-        Halt::Io(err) => Ok(Err(format!("could not be followed: {err}"))),
-    }
+    let cleanup = launch
+        .force_stop(process::SUPERVISOR_GRACE)
+        .err()
+        .map(|err| format!("stopping login check: {err}"));
+    let problem = match halt {
+        Halt::Stopped(status) => return Err(Denied::Stopped(status, cleanup)),
+        Halt::TimedOut => format!("gave no answer in {CHECK_LIMIT:?}"),
+        Halt::Io(err) => format!("could not be followed: {err}"),
+    };
+    Ok(Err(match cleanup {
+        Some(detail) => format!("{problem}; {detail}"),
+        None => problem,
+    }))
 }
 
 /// Collects the command's output until it exits, without ever blocking on its pipes: a
@@ -193,17 +183,6 @@ fn read_some(stream: &mut Option<File>, text: &mut Vec<u8>) -> io::Result<()> {
         Err(err) => return Err(err),
     }
     assert!(text.len() <= REPORT_BYTES, "the kept report is bounded");
-    Ok(())
-}
-
-/// Kills the command's process group, unless the command has already been reaped: its
-/// group id is then no longer ours to signal.
-fn stop(child: &mut Child, cleanup: bool) -> io::Result<()> {
-    if child.try_wait()?.is_some() {
-        return Ok(());
-    }
-    process::signal_run(child.id(), libc::SIGKILL, cleanup)?;
-    child.wait()?;
     Ok(())
 }
 

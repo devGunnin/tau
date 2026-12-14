@@ -1,0 +1,17 @@
+#!/bin/sh
+fd=$2
+mode=$4
+fail() { printf 'cleanup failed' >"/proc/self/fd/$fd"; exit 125; }
+if [ "$5" = auth ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    echo 'private login diagnostic' >&2
+    case "$mode" in login-*) ;; *) printf '\000' >"/proc/self/fd/$fd"; exit 0 ;; esac
+elif [ "$mode" = parser ]; then
+    echo '{"type":"result","is_error":true,"subtype":"error_max_turns"}'
+    fail
+fi
+trap fail USR1 TERM
+touch ready
+attempts=0
+while [ "$attempts" -lt 300 ]; do sleep 0.02; attempts=$((attempts + 1)); done
+exit 1

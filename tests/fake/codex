@@ -29,11 +29,18 @@ mode=${prompt%% *}
 
 # Leaves one child in the CLI's group and a TERM-proof daemon in a new session.
 detach() {
+  echo "$PPID" > supervisor.pid
+  echo $$ > self.pid
   sleep 30 &
   echo $! > group.pid
-  setsid sh -c 'trap "" TERM; echo $$ > session.pid; sleep 30 & echo $! > leaf.pid; wait' \
+  setsid env -i sh -c 'trap "" TERM; echo $$ > session.pid; sleep 30 & echo $! > leaf.pid; wait' \
     < /dev/null > /dev/null 2>&1 &
-  while [ ! -s leaf.pid ]; do sleep 0.01; done
+  attempts=0
+  while [ ! -s leaf.pid ]; do
+    [ "$attempts" -lt 300 ] || exit 1
+    attempts=$((attempts + 1))
+    sleep 0.01
+  done
 }
 
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$thread"

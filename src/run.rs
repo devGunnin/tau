@@ -4,7 +4,8 @@ use std::env;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::panic;
-use std::process::{Child, ChildStdin, ExitStatus};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use crate::claude::{self, Claude};
 use crate::codex;
 use crate::event::{Done, Event, Status, Tokens};
 use crate::login::{self, Denied};
-use crate::process::{self, Program};
+use crate::process::{self, Launch, Program};
 use crate::spec::{Engine, Error, RunSpec};
 
 /// How long a stopped CLI gets to exit on SIGTERM before the group is killed.
@@ -106,16 +107,22 @@ impl Iterator for Run {
 /// Returns at once; the run checks the CLI's login, then starts it. A CLI that is refused
 /// or cannot be started ends the run `failed`. Dropping the `Run` does not stop the CLI.
 pub fn start(spec: RunSpec) -> Result<Run, Error> {
-    start_with(spec, false)
+    start_with(spec, None)
 }
 
-// Only the Pneuma binary implements the private supervisor command.
+/// Starts a supervised Linux run using the given absolute path to the Pneuma executable.
 #[doc(hidden)]
-pub fn start_reaping(spec: RunSpec) -> Result<Run, Error> {
-    start_with(spec, true)
+pub fn start_reaping(spec: RunSpec, supervisor: &Path) -> Result<Run, Error> {
+    if !cfg!(target_os = "linux") {
+        return Err(Error::Refused("tree cleanup requires a Linux child subreaper".into()));
+    }
+    if !supervisor.is_absolute() {
+        return Err(Error::Invalid("the supervisor path must be absolute".into()));
+    }
+    start_with(spec, Some(supervisor.to_owned()))
 }
 
-fn start_with(mut spec: RunSpec, cleanup: bool) -> Result<Run, Error> {
+fn start_with(mut spec: RunSpec, supervisor: Option<PathBuf>) -> Result<Run, Error> {
     spec.validate()?;
     if let Some(cwd) = spec.cwd.as_mut().filter(|cwd| cwd.is_relative()) {
         let base = env::current_dir().map_err(|err| {
@@ -132,9 +139,12 @@ fn start_with(mut spec: RunSpec, cleanup: bool) -> Result<Run, Error> {
     let (event_tx, events) = mpsc::channel();
     let watchers = control.clone();
     let path = spec.program.take().unwrap_or_else(|| spec.engine.program().into());
-    let program = Program { path, cleanup };
+    let program = Program { path, supervisor, deferred_reap: Default::default() };
     let driver = thread::Builder::new()
-        .spawn(move || launch(spec, program, watchers, inbox, event_tx))
+        .spawn(move || {
+            launch(spec, &program, watchers, inbox, event_tx);
+            program.reap_deferred();
+        })
         .map_err(|err| Error::Refused(format!("could not start run driver: {err}")))?;
     Ok(Run { events, control, driver, done: None })
 }
@@ -142,7 +152,7 @@ fn start_with(mut spec: RunSpec, cleanup: bool) -> Result<Run, Error> {
 /// One whole run on its own thread. Whatever happens, the last event is `Done`.
 fn launch(
     mut spec: RunSpec,
-    program: Program,
+    program: &Program,
     control: Sender<Msg>,
     inbox: Receiver<Msg>,
     events: Sender<Event>,
@@ -157,15 +167,17 @@ fn launch(
         }
         deadline.filter(|&at| Instant::now() >= at).map(|_| Status::TimedOut)
     };
-    let checked = login::require_subscription(spec.engine, &program, spec.cwd.as_deref(), &stopped);
+    let checked = login::require_subscription(spec.engine, program, spec.cwd.as_deref(), &stopped);
     let (status, error) = match checked {
-        Ok(()) => match start_cli(&mut spec, &program, &control) {
-            Ok(cli) => return Driver::new(cli, spec, started, inbox, events).run(),
+        Ok(()) => match start_cli(&mut spec, program, &control) {
+            Ok(cli) => return Driver::drive(cli, spec, started, inbox, events),
             Err(err) => (Status::Failed, Some(not_started(err))),
         },
         Err(Denied::Refused(reason)) => (Status::Failed, Some(format!("refused to run: {reason}"))),
         Err(Denied::NotStarted(err)) => (Status::Failed, Some(not_started(err))),
-        Err(Denied::Stopped(status)) => (status, time_limit_error(status, spec.time_limit)),
+        Err(Denied::Stopped(status, detail)) => {
+            (status, stopped_error(status, spec.time_limit, detail))
+        }
     };
     let done = Done {
         status,
@@ -181,25 +193,36 @@ fn launch(
     let _ = events.send(Event::Done(done));
 }
 
-/// What `error` says of a run that Pneuma stopped: only a time limit needs explaining.
-fn time_limit_error(stopped: Status, limit: Option<Duration>) -> Option<String> {
-    if stopped != Status::TimedOut {
-        return None;
+fn stopped_error(
+    status: Status,
+    limit: Option<Duration>,
+    detail: Option<String>,
+) -> Option<String> {
+    assert!(matches!(status, Status::Cancelled | Status::TimedOut));
+    if status == Status::Cancelled {
+        return detail;
     }
     let limit = limit.expect("only a time limit times a run out");
-    Some(format!("time limit of {}s reached", limit.as_secs_f64()))
+    let reason = format!("time limit of {}s reached", limit.as_secs_f64());
+    Some(match detail {
+        Some(error) => format!("{reason}; {error}"),
+        None => reason,
+    })
 }
 
 /// A started CLI with its output parser and the threads that watch it.
-struct Cli {
-    child: Child,
-    cleanup: bool,
+struct Cli<'a> {
+    launch: Launch<'a>,
     parser: Box<dyn Parser>,
     baseline_warning: Option<String>,
     run_over: PipeWriter,
 }
 
-fn start_cli(spec: &mut RunSpec, program: &Program, control: &Sender<Msg>) -> io::Result<Cli> {
+fn start_cli<'a>(
+    spec: &mut RunSpec,
+    program: &'a Program,
+    control: &Sender<Msg>,
+) -> io::Result<Cli<'a>> {
     let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
         Engine::ClaudeCode => (
             claude::args(spec),
@@ -212,16 +235,13 @@ fn start_cli(spec: &mut RunSpec, program: &Program, control: &Sender<Msg>) -> io
             (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
         }
     };
-    let mut child = process::spawn(program, &args, spec.cwd.as_deref(), spec.lineage.as_ref())?;
-    match watch(&mut child, stdin_text, control) {
-        Ok(run_over) => {
-            Ok(Cli { child, cleanup: program.cleanup, parser, baseline_warning: warning, run_over })
-        }
+    let mut launch =
+        process::spawn(program, &args, spec.cwd.as_deref(), spec.lineage.as_ref(), Stdio::piped())?;
+    match watch(&mut launch.child, stdin_text, control) {
+        Ok(run_over) => Ok(Cli { launch, parser, baseline_warning: warning, run_over }),
         Err(err) => {
             // The exit watcher starts last, so we still own the unreaped process group.
-            if let Err(cleanup) = process::signal_run(child.id(), libc::SIGKILL, program.cleanup)
-                .and_then(|()| child.wait())
-            {
+            if let Err(cleanup) = launch.force_stop_unreaped(process::SUPERVISOR_GRACE) {
                 return Err(io::Error::other(format!("{err}; could not clean up CLI: {cleanup}")));
             }
             Err(err)
@@ -337,8 +357,6 @@ fn receive_until(inbox: &Receiver<Msg>, until: Instant) -> Result<Msg, RecvTimeo
 }
 
 struct Driver {
-    child: Child,
-    cleanup: bool,
     /// Set when the group id can no longer be trusted to be the CLI's: never signal then.
     group_lost: bool,
     parser: Box<dyn Parser>,
@@ -359,17 +377,15 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(
+    fn drive(
         cli: Cli,
         spec: RunSpec,
         started: Instant,
         inbox: Receiver<Msg>,
         events: Sender<Event>,
-    ) -> Driver {
-        Driver {
-            cleanup: cli.cleanup,
+    ) {
+        let driver = Driver {
             group_lost: false,
-            child: cli.child,
             parser: cli.parser,
             inbox,
             events,
@@ -384,16 +400,12 @@ impl Driver {
             diagnostics: String::new(),
             baseline_warning: cli.baseline_warning,
             run_over: cli.run_over,
-        }
+        };
+        driver.run(cli.launch);
     }
 
-    fn run(mut self) {
-        let stopped = self.pump_until_exit();
-        if stopped.is_some() && !self.cleanup {
-            // A supervised run already drained its descendants before exiting.
-            self.signal(libc::SIGKILL);
-        }
-        let exit = self.child.wait();
+    fn run(mut self, launch: Launch<'_>) {
+        let (stopped, exit) = self.pump_until_exit(launch);
         self.drain_output();
         let late = self.parser.late_usage(self.session.as_deref());
         if let Ok(Some(tokens)) = &late {
@@ -414,7 +426,8 @@ impl Driver {
     }
 
     /// Handles output until the CLI exits. Returns why Pneuma stopped it, if it did.
-    fn pump_until_exit(&mut self) -> Option<Status> {
+    fn pump_until_exit(&mut self, launch: Launch<'_>) -> (Option<Status>, io::Result<ExitStatus>) {
+        let mut forced = false;
         let mut stopped = None;
         // When to act without being told to: the time limit, then the end of the grace.
         // A limit too far off to represent is no limit at all.
@@ -426,23 +439,35 @@ impl Driver {
                 None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match msg {
-                Ok(Msg::Exited) => return stopped,
+                Ok(Msg::Exited) => break,
+                Ok(Msg::WatchFailed(problem)) if launch.supervised() => {
+                    // force_stop checks ownership with try_wait before signalling the supervisor.
+                    let error = match launch.force_stop(process::SUPERVISOR_GRACE) {
+                        Ok(_) => problem,
+                        Err(err) => format!("{problem}; could not stop supervisor: {err}"),
+                    };
+                    return (stopped, Err(io::Error::other(error)));
+                }
                 Ok(Msg::WatchFailed(problem)) => {
                     self.group_lost = true;
                     self.note(&problem);
-                    return stopped;
+                    break;
                 }
                 Ok(Msg::Cancel) if stopped.is_none() => {
                     stopped = Some(Status::Cancelled);
-                    wake = Some(self.terminate());
+                    wake = Some(self.terminate(&launch));
                 }
                 Err(RecvTimeoutError::Timeout) if stopped.is_none() => {
                     stopped = Some(Status::TimedOut);
-                    wake = Some(self.terminate());
+                    wake = Some(self.terminate(&launch));
+                }
+                Err(RecvTimeoutError::Timeout) if forced => {
+                    return (stopped, launch.kill_unresponsive());
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.signal(libc::SIGKILL);
-                    wake = None;
+                    self.signal(&launch, libc::SIGKILL);
+                    forced = true;
+                    wake = launch.supervised().then(|| Instant::now() + process::SUPERVISOR_GRACE);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     unreachable!("the exit watcher reports before it hangs up")
@@ -450,19 +475,23 @@ impl Driver {
                 Ok(other) => self.absorb(other),
             }
         }
+        if stopped.is_some() && !launch.supervised() {
+            self.signal(&launch, libc::SIGKILL);
+        }
+        (stopped, launch.wait())
     }
 
     /// Asks the process tree to stop and returns when to kill it if it has not.
-    fn terminate(&mut self) -> Instant {
-        self.signal(libc::SIGTERM);
+    fn terminate(&mut self, launch: &Launch<'_>) -> Instant {
+        self.signal(launch, libc::SIGTERM);
         Instant::now() + STOP_GRACE
     }
 
-    fn signal(&mut self, signal: libc::c_int) {
+    fn signal(&mut self, launch: &Launch<'_>, signal: libc::c_int) {
         if self.group_lost {
             return self.note("pneuma: the process group was not signalled: it may not be ours");
         }
-        if let Err(err) = process::signal_run(self.child.id(), signal, self.cleanup) {
+        if let Err(err) = launch.signal(signal) {
             self.note(&format!("pneuma: could not signal the process group: {err}"));
         }
     }
@@ -546,7 +575,10 @@ impl Driver {
     fn finish(&self, stopped: Option<Status>, exit: io::Result<ExitStatus>) -> Done {
         let verdict = self.parser.verdict();
         let (status, error) = match (stopped, &exit, verdict) {
-            (Some(status), ..) => (status, time_limit_error(status, self.time_limit)),
+            (Some(status), ..) => {
+                let detail = exit.as_ref().err().map(ToString::to_string);
+                (status, stopped_error(status, self.time_limit, detail))
+            }
             (None, Ok(exit), Some(Ok(_))) if exit.success() => (Status::Ok, None),
             (None, ..) => (Status::Failed, Some(self.failure(&exit, verdict))),
         };
@@ -567,14 +599,22 @@ impl Driver {
     }
 
     fn failure(&self, exit: &io::Result<ExitStatus>, verdict: Option<&Verdict>) -> String {
+        let exit = match exit {
+            Ok(exit) => exit,
+            Err(err) => {
+                return match verdict {
+                    Some(Err(message)) => format!("{message}; {err}"),
+                    _ => err.to_string(),
+                };
+            }
+        };
         if let Some(Err(message)) = verdict {
             return message.clone();
         }
         let engine = self.engine.program();
-        let what = match (exit, verdict) {
-            (Err(err), _) => format!("could not wait for {engine}: {err}"),
-            (Ok(exit), None) => format!("{engine} ended without a result ({exit})"),
-            (Ok(exit), Some(_)) => format!("{engine} reported success but ended with {exit}"),
+        let what = match verdict {
+            None => format!("{engine} ended without a result ({exit})"),
+            Some(_) => format!("{engine} reported success but ended with {exit}"),
         };
         match self.diagnostics.trim() {
             "" => what,

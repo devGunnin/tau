@@ -487,8 +487,12 @@ impl Bus {
             if ledger.stopping || entry.cancelled {
                 return unstarted(Status::Cancelled, None, Instant::now());
             }
-            let start = if self.cleanup { pneuma::start_reaping } else { pneuma::start };
-            match start(spec) {
+            let started = if self.cleanup {
+                pneuma::start_reaping(spec, Path::new("/proc/self/exe"))
+            } else {
+                pneuma::start(spec)
+            };
+            match started {
                 Ok(run) => {
                     ledger.runs[key].cancel = Some(run.canceller());
                     run

@@ -1,4 +1,7 @@
 //! Standalone server, including real HTTP clients and restart from the journal.
+#[cfg(target_os = "linux")]
+#[path = "bus/cleanup.rs"]
+mod cleanup;
 mod common;
 
 use common::{fake_dir, scratch, wait_until};
@@ -403,89 +406,4 @@ fn stopping_the_server_stops_engines_and_preserves_pending_jobs_for_replay() {
     let results = values(&restarted.call(&dir, &["wait", "running", "next"]));
     assert_eq!(results[0]["status"], "cancelled");
     assert_eq!(results[1]["status"], "blocked");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn tree_cleanup_drains_login_and_engine_before_wait_returns() {
-    let dir = scratch("bus-cleanup");
-    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
-    fs::write(dir.join("login"), "helper").unwrap();
-    bus.run(&dir, "worker", &[], "linger");
-    let result = values(&bus.call(&dir, &["wait", "worker"]));
-    assert_eq!(result[0]["status"], "ok", "{result:?}");
-    assert_eq!(result[0]["final_text"], "reply: linger");
-    for name in ["helper.pid", "grandchild.pid"] {
-        let pid = common::recorded_pid(&dir, name);
-        assert!(!common::is_alive(pid), "{name} still running ({pid})");
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn tree_cleanup_survives_forced_stop_and_server_death() {
-    for stop in ["cancel", "crash"] {
-        let dir = scratch(&format!("bus-cleanup-{stop}"));
-        let mut bus = Server::with_args(&dir, &["--cleanup", "tree"]);
-        bus.run(&dir, "worker", &[], "escape");
-        let leader = common::recorded_pid(&dir, "self.pid");
-        let child = common::recorded_pid(&dir, "grandchild.pid");
-        let leaf = common::recorded_pid(&dir, "leaf.pid");
-        assert!(common::is_alive(leader) && common::is_alive(child) && common::is_alive(leaf));
-        if stop == "cancel" {
-            bus.call(&dir, &["cancel", "worker"]);
-            let result = values(&bus.call(&dir, &["wait", "worker"]));
-            assert_eq!(result[0]["status"], "cancelled", "{result:?}");
-        } else {
-            bus.process.kill().unwrap();
-            bus.process.wait().unwrap();
-            wait_until(|| !common::is_alive(leaf));
-        }
-        for pid in [leader, child, leaf] {
-            assert!(!common::is_alive(pid), "{stop} left {pid} running");
-        }
-    }
-}
-
-/// What the fake CLIs' `detach-*` modes leave behind, once all of it is running.
-#[cfg(target_os = "linux")]
-fn detached(dir: &Path) -> Vec<u32> {
-    ["group.pid", "session.pid", "leaf.pid"]
-        .iter()
-        .map(|name| common::recorded_pid(dir, name))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
-    let dir = scratch("bus-cleanup-outcomes");
-    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
-    for engine in ["claude-code", "codex"] {
-        let bystander = format!("{engine}-bystander");
-        bus.run_on(&dir, &bystander, engine, "detach-hang");
-        let kept = detached(&dir.join(&bystander));
-        for (outcome, status) in [("ok", "ok"), ("fail", "failed"), ("hang", "cancelled")] {
-            let id = format!("{engine}-{outcome}");
-            bus.run_on(&dir, &id, engine, &format!("detach-{outcome}"));
-            let started = detached(&dir.join(&id));
-            if outcome == "hang" {
-                bus.call(&dir, &["cancel", &id]);
-            }
-            let result = values(&bus.call(&dir, &["wait", &id]));
-            assert_eq!(result[0]["status"], status, "{result:?}");
-            for pid in started {
-                assert!(!common::is_alive(pid), "{id} left {pid} running");
-            }
-            for &pid in &kept {
-                assert!(common::is_alive(pid), "{id} took {bystander}'s {pid} with it");
-            }
-        }
-        bus.call(&dir, &["cancel", &bystander]);
-        let result = values(&bus.call(&dir, &["wait", &bystander]));
-        assert_eq!(result[0]["status"], "cancelled", "{result:?}");
-        for pid in kept {
-            assert!(!common::is_alive(pid), "{bystander} left {pid} running");
-        }
-    }
 }
