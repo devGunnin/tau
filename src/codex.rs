@@ -13,6 +13,12 @@ use crate::event::{Event, Tokens};
 use crate::run::{Parser, TurnResults, Verdict};
 use crate::spec::RunSpec;
 
+const INBOX_HOOK: [&str; 3] = [
+    "--dangerously-bypass-hook-trust",
+    "-c",
+    r#"hooks.PostToolUse=[{hooks=[{type="command",command="tau inbox --hook"}]}]"#,
+];
+
 /// Arguments for a headless run; `-` makes Codex read the prompt from stdin.
 pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
@@ -32,6 +38,11 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
         "features.multi_agent_v2=false",
     ];
     args.extend(fixed.map(String::from));
+    if spec.lineage.is_some() {
+        // As for Claude Code, bus messages arrive after each tool call. Codex skips hooks
+        // given on the command line unless its trust review is bypassed.
+        args.extend(INBOX_HOOK.map(String::from));
+    }
     if let Some(model) = &spec.model {
         args.extend(["-m".into(), model.clone()]);
     }
@@ -349,7 +360,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::spec::{Engine, PREAMBLE};
+    use crate::spec::{Engine, Lineage, PREAMBLE};
 
     #[test]
     fn builds_bypass_args_for_new_and_resumed_sessions() {
@@ -382,6 +393,27 @@ mod tests {
             ["-m", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "thread-9", "-"]
         );
         assert_eq!(stdin_text(&spec), "do it");
+    }
+
+    #[test]
+    fn bus_runs_check_the_inbox_after_tool_calls() {
+        let mut spec = RunSpec::new(Engine::Codex, "do it");
+        assert!(!args(&spec).iter().any(|arg| arg.contains("hook")));
+        spec.lineage = Some(Lineage {
+            bus: "http://localhost/#test".into(),
+            id: "run".into(),
+            parent: None,
+            depth: 0,
+            max_depth: None,
+        });
+        let fresh = args(&spec);
+        let hook = fresh.windows(INBOX_HOOK.len()).position(|run| run == INBOX_HOOK);
+        assert_eq!(hook, Some(10), "the hook follows the fixed flags");
+        assert_eq!(fresh.last().map(String::as_str), Some("-"));
+        spec.resume = Some("thread-9".into());
+        let resumed = args(&spec);
+        assert!(resumed.windows(INBOX_HOOK.len()).any(|run| run == INBOX_HOOK));
+        assert_eq!(resumed[resumed.len() - 2..], ["thread-9", "-"]);
     }
 
     #[test]
