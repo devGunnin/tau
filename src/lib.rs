@@ -1,4 +1,4 @@
-//! Pneuma runs the Claude Code and Codex CLIs headless and stays out of the agent's way.
+//! Pneuma runs the Claude Code, Codex and agy CLIs headless and stays out of the agent's way.
 //!
 //! ```no_run
 //! use pneuma::{Engine, Event, RunSpec};
@@ -14,6 +14,7 @@
 //! # Ok::<(), pneuma::Error>(())
 //! ```
 
+mod agy;
 mod claude;
 mod codex;
 mod event;

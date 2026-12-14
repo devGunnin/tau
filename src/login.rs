@@ -61,6 +61,7 @@ pub(crate) fn require_subscription(
     let args = match engine {
         Engine::ClaudeCode => ["auth", "status"],
         Engine::Codex => ["login", "status"],
+        Engine::Agy => ["login", "--status"],
     };
     let asked = format!("`{} {}`", engine.program(), args.join(" "));
     let refused = |problem: String| {
@@ -75,6 +76,7 @@ pub(crate) fn require_subscription(
         _ if !report.exit.success() => Some(format!("failed ({})", report.exit)),
         Engine::ClaudeCode => claude_problem(&report.stdout),
         Engine::Codex => codex_problem(&report.stdout, &report.stderr),
+        Engine::Agy => agy_problem(&report.stdout),
     };
     problem.map_or(Ok(()), |problem| Err(refused(problem)))
 }
@@ -96,6 +98,14 @@ fn codex_problem(stdout: &str, stderr: &str) -> Option<String> {
     let on_subscription =
         [stdout, stderr].iter().any(|text| text.contains("Logged in using ChatGPT"));
     (!on_subscription).then(|| "does not report a ChatGPT login".to_string())
+}
+
+/// Says nothing of the report itself: it names the account.
+fn agy_problem(stdout: &str) -> Option<String> {
+    let on_subscription = stdout.lines().any(|line| {
+        line.starts_with("Signed in as ") && line.trim_end().ends_with(" (Google OAuth).")
+    });
+    (!on_subscription).then(|| "does not report a Google OAuth login".to_string())
 }
 
 /// Runs the CLI's own status command. The inner error says why it gave no usable report.
@@ -211,5 +221,14 @@ mod tests {
         let problem = codex_problem("", "Logged in using an API key - sk-proj-***abc").unwrap();
         assert!(!problem.contains("sk-"), "{problem}");
         assert!(codex_problem("Not logged in", "").is_some());
+    }
+
+    #[test]
+    fn agy_must_be_on_google_oauth_and_the_account_is_never_quoted() {
+        assert_eq!(agy_problem("Signed in as a@b.c (Google OAuth).\n"), None);
+        let problem = agy_problem("Signed in as a@b.c (API key).\n").unwrap();
+        assert!(!problem.contains("a@b.c"), "{problem}");
+        assert!(agy_problem("Not signed in.\n").is_some());
+        assert!(agy_problem("note: Signed in as a@b.c (Google OAuth).").is_some());
     }
 }

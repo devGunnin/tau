@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::agy::{self, Agy};
 use crate::claude::{self, Claude};
 use crate::codex;
 use crate::event::{Done, Event, Status, Tokens};
@@ -256,6 +257,7 @@ fn start_cli<'a>(
             let (parser, warning) = codex::parser(spec);
             (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
         }
+        Engine::Agy => (agy::args(spec), agy::stdin_text(spec), Box::new(Agy::default()), None),
     };
     let mut launch =
         process::spawn(program, &args, spec.cwd.as_deref(), spec.lineage.as_ref(), Stdio::piped())?;

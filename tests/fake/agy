@@ -1,0 +1,39 @@
+#!/bin/sh
+# Fake agy CLI for tests. It records its arguments and stdin in the working directory.
+# A prompt containing `fail` ends with an error result; a file named `login` holding
+# `api` makes `login --status` report a login other than Google OAuth.
+if [ "$1 $2" = "login --status" ]; then
+  if [ "$(cat login 2>/dev/null)" = api ]; then
+    echo "Signed in as someone@example.com (API key)."
+  else
+    echo "Signed in as someone@example.com (Google OAuth)."
+  fi
+  exit 0
+fi
+printf '%s\n' "$@" > args.txt
+stdin=$(cat)
+printf '%s' "$stdin" > prompt.txt
+conv=33333333-3333-4333-8333-333333333333
+for arg in "$@"; do
+  case $arg in --conversation=*) conv=${arg#--conversation=} ;; esac
+done
+
+printf '{"event":"init","conversation_id":"%s","init":{"model":"m"}}\n' "$conv"
+step() {
+  printf '{"event":"step_update","step_update":{"conversation_id":"%s",%s}}\n' "$conv" "$1"
+}
+case $stdin in
+  *fail*)
+    step '"step_index":0,"state":"DONE","step_type":"user_input"'
+    echo '{"event":"result","result":{"status":"ERROR","response":"","error":"quota exhausted"}}'
+    exit 1
+    ;;
+esac
+step '"step_index":0,"state":"DONE","step_type":"user_input"'
+step '"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Running "'
+step '"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"it.\n","usage":{"input_tokens":9685,"output_tokens":106,"thinking_tokens":59,"cache_read_tokens":0}'
+step '"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"}}'
+step '"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi"}'
+step '"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"done\n","usage":{"input_tokens":2127,"output_tokens":10,"thinking_tokens":8,"cache_read_tokens":7776}'
+# Like the real CLI, the result's usage spans the whole conversation.
+echo '{"event":"result","result":{"status":"SUCCESS","response":"done\n","usage":{"input_tokens":99999,"output_tokens":999,"cache_read_tokens":0}}}'
