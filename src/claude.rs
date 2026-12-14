@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::event::{Event, Tokens};
-use crate::run::{Parser, Verdict};
+use crate::run::{Parser, TurnResults};
 use crate::spec::RunSpec;
 
 pub(crate) const SUMMARY_CHARS: usize = 200;
@@ -38,31 +38,33 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct Claude {
     session_seen: bool,
-    /// Usage per assistant message id: the fallback total until the `result` line arrives.
+    /// Kept across results so a repeated message block contributes only its change.
     by_message: HashMap<String, Tokens>,
+    checkpoint: Tokens,
     running: Tokens,
     cost_usd: Option<f64>,
-    verdict: Option<Verdict>,
+    turns: TurnResults,
 }
 
 impl Parser for Claude {
     fn feed(&mut self, line: &Value) -> Vec<Event> {
         let mut events = Vec::new();
         let id = line["session_id"].as_str().filter(|id| !id.is_empty());
-        if let Some(id) = id.filter(|_| !self.session_seen) {
+        let top_level = line["parent_tool_use_id"].is_null();
+        if let Some(id) = id.filter(|_| top_level && !self.session_seen) {
             self.session_seen = true;
             events.push(Event::Session { id: id.into() });
         }
         match line["type"].as_str() {
             Some("assistant") => self.assistant(&line["message"], &mut events),
-            Some("result") => self.result(line, &mut events),
+            Some("result") if top_level => self.result(line, &mut events),
             _ => {}
         }
         events
     }
 
-    fn verdict(&self) -> Option<&Verdict> {
-        self.verdict.as_ref()
+    fn turns(&self) -> &TurnResults {
+        &self.turns
     }
 }
 
@@ -82,9 +84,6 @@ impl Claude {
         let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.verdict.is_some() {
-            return;
-        }
         // Each block can update just part of the same message's usage.
         let previous = self.by_message.get(id).copied().unwrap_or_default();
         let usage = tokens_of(&message["usage"], previous);
@@ -92,23 +91,21 @@ impl Claude {
             return;
         }
         self.by_message.insert(id.into(), usage);
-        let remaining = self.running.saturating_sub(&previous);
-        debug_assert_eq!(remaining.plus(&previous), self.running);
-        let total = remaining.plus(&usage);
-        debug_assert_eq!(total.saturating_sub(&usage), remaining);
-        self.running = total;
-        events.push(Event::Usage { tokens: total, cost_usd: None });
+        self.running = self.running.revise_message(previous, usage);
+        events.push(Event::Usage { tokens: self.running, cost_usd: self.cost_usd });
     }
 
     fn result(&mut self, line: &Value, events: &mut Vec<Event>) {
         let text = line["result"].as_str().unwrap_or_default();
-        self.verdict = Some(if line["is_error"].as_bool() == Some(true) {
+        if line["is_error"].as_bool() == Some(true) {
             let subtype = line["subtype"].as_str().unwrap_or("error");
-            Err(if text.is_empty() { subtype.into() } else { text.into() })
+            self.turns.verdict =
+                Some(Err(if text.is_empty() { subtype.into() } else { text.into() }));
         } else {
-            Ok(text.into())
-        });
-        self.running = run_total(line, self.running);
+            self.turns.success(text.into());
+        }
+        self.running = run_total(line, self.checkpoint, self.running);
+        self.checkpoint = self.running;
         self.cost_usd = line["total_cost_usd"].as_f64().or(self.cost_usd);
         events.push(Event::Usage { tokens: self.running, cost_usd: self.cost_usd });
     }
@@ -123,20 +120,35 @@ fn tokens_of(usage: &Value, previous: Tokens) -> Tokens {
     }
 }
 
-/// Prefer all-model totals, then the main loop, then the messages, for each reported counter.
-fn run_total(result: &Value, previous: Tokens) -> Tokens {
-    let fallback = tokens_of(&result["usage"], previous);
-    let Some(models) = result["modelUsage"].as_object() else {
-        return fallback;
-    };
-    let sum = |key: &str| {
-        models.values().filter_map(|model| model[key].as_u64()).reduce(u64::saturating_add)
+/// modelUsage spans turns, usage covers this turn, and missing counters keep their live estimate.
+fn run_total(result: &Value, checkpoint: Tokens, live: Tokens) -> Tokens {
+    let counter = |model_key: &str, turn_key: &str, before: u64, estimate: u64| {
+        result["modelUsage"]
+            .as_object()
+            .and_then(|models| {
+                models
+                    .values()
+                    .filter_map(|model| model[model_key].as_u64())
+                    .reduce(u64::saturating_add)
+            })
+            .or_else(|| result["usage"][turn_key].as_u64().map(|turn| before.saturating_add(turn)))
+            .unwrap_or(estimate)
     };
     Tokens {
-        input: sum("inputTokens").unwrap_or(fallback.input),
-        output: sum("outputTokens").unwrap_or(fallback.output),
-        cache_read: sum("cacheReadInputTokens").unwrap_or(fallback.cache_read),
-        cache_write: sum("cacheCreationInputTokens").unwrap_or(fallback.cache_write),
+        input: counter("inputTokens", "input_tokens", checkpoint.input, live.input),
+        output: counter("outputTokens", "output_tokens", checkpoint.output, live.output),
+        cache_read: counter(
+            "cacheReadInputTokens",
+            "cache_read_input_tokens",
+            checkpoint.cache_read,
+            live.cache_read,
+        ),
+        cache_write: counter(
+            "cacheCreationInputTokens",
+            "cache_creation_input_tokens",
+            checkpoint.cache_write,
+            live.cache_write,
+        ),
     }
 }
 
@@ -227,7 +239,7 @@ mod tests {
         }});
         let events = parser.feed(&result);
         assert_eq!(events, [Event::Usage { tokens: usage(14, 85, 7, 1), cost_usd: Some(0.25) }]);
-        assert_eq!(parser.verdict(), Some(&Ok("done".to_string())));
+        assert_eq!(parser.verdict(), Some(&Ok(())));
 
         let failed = json!({"type": "result", "subtype": "error_max_turns", "is_error": true});
         parser.feed(&failed);
@@ -254,7 +266,7 @@ mod tests {
             json!({"type":"result","modelUsage":{"main":{"costUSD":0.1}},"total_cost_usd":0.1});
         assert_eq!(parser.feed(&priced), [Event::Usage { tokens, cost_usd: Some(0.1) }]);
         let zero = json!({"type":"result","modelUsage":{"main":{"inputTokens":0}}});
-        assert_eq!(run_total(&zero, tokens), usage(0, 5, 0, 0));
+        assert_eq!(run_total(&zero, Tokens::default(), tokens), usage(0, 5, 0, 0));
     }
 
     #[test]
@@ -274,6 +286,31 @@ mod tests {
         let expected = Event::Usage { tokens: usage(6, 9, 12, 0), cost_usd: Some(0.25) };
         assert_eq!(parser.feed(&result), std::slice::from_ref(&expected));
         assert_eq!(parser.feed(&json!({"type":"result","is_error":true})), [expected]);
+    }
+
+    #[test]
+    fn message_revisions_apply_only_the_change_since_an_authoritative_result() {
+        let mut parser = Claude::default();
+        let message = json!({"type":"assistant","message":{"id":"m","usage":{
+            "input_tokens":10,"output_tokens":15}}});
+        parser.feed(&message);
+        parser.feed(
+            &json!({"type":"result","modelUsage":{"main":{"inputTokens":3,"outputTokens":30}},
+            "total_cost_usd":0.25}),
+        );
+        assert!(parser.feed(&message).is_empty());
+        let revision = json!({"type":"assistant","message":{"id":"m","usage":{
+            "input_tokens":11,"output_tokens":12}}});
+        assert_eq!(
+            parser.feed(&revision),
+            [Event::Usage { tokens: usage(4, 27, 0, 0), cost_usd: Some(0.25) }]
+        );
+        let end = json!({"type":"result","modelUsage":{"main":{"outputTokens":21}},
+            "usage":{"input_tokens":2}});
+        assert_eq!(
+            parser.feed(&end),
+            [Event::Usage { tokens: usage(5, 21, 0, 0), cost_usd: Some(0.25) }]
+        );
     }
 
     #[test]

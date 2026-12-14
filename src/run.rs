@@ -26,13 +26,35 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// How much stderr and unparsed stdout is kept to explain a failure.
 const DIAGNOSTICS_BYTES: usize = 4096;
 
-/// How the engine itself says the run ended: the final text, or an error.
-pub(crate) type Verdict = Result<String, String>;
+pub(crate) type Verdict = Result<(), String>;
+
+/// One CLI process can complete multiple turns before it exits.
+#[derive(Default)]
+pub(crate) struct TurnResults {
+    reports: Vec<String>,
+    pub verdict: Option<Verdict>,
+}
+
+impl TurnResults {
+    pub fn success(&mut self, report: String) {
+        if !report.trim().is_empty() {
+            self.reports.push(report);
+        }
+        self.verdict = Some(Ok(()));
+    }
+
+    fn final_text(&self, fallback: &str) -> String {
+        if self.reports.is_empty() { fallback.into() } else { self.reports.join("\n\n") }
+    }
+}
 
 /// Turns one engine's JSON output lines into Pneuma events.
 pub(crate) trait Parser: Send {
     fn feed(&mut self, line: &Value) -> Vec<Event>;
-    fn verdict(&self) -> Option<&Verdict>;
+    fn turns(&self) -> &TurnResults;
+    fn verdict(&self) -> Option<&Verdict> {
+        self.turns().verdict.as_ref()
+    }
     /// Usage the engine did not print because the run was cut short, where it is on record.
     fn late_usage(&self, _session: Option<&str>) -> Result<Option<Tokens>, String> {
         Ok(None)
@@ -582,10 +604,7 @@ impl Driver {
             (None, Ok(exit), Some(Ok(_))) if exit.success() => (Status::Ok, None),
             (None, ..) => (Status::Failed, Some(self.failure(&exit, verdict))),
         };
-        let final_text = match verdict {
-            Some(Ok(text)) if !text.is_empty() => text.clone(),
-            _ => self.last_text.clone(),
-        };
+        let final_text = self.parser.turns().final_text(&self.last_text);
         Done {
             status,
             final_text,
