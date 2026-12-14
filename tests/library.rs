@@ -12,6 +12,7 @@ use pneuma::{Engine, Error, Event, PREAMBLE, RunSpec, Status, Tokens};
 
 const CLAUDE_SESSION: &str = "11111111-1111-4111-8111-111111111111";
 const CODEX_THREAD: &str = "22222222-2222-4222-8222-222222222222";
+const AGY_CONVERSATION: &str = "33333333-3333-4333-8333-333333333333";
 
 #[test]
 fn claude_run_streams_events_and_captures_tokens_and_cost() {
@@ -82,6 +83,40 @@ fn codex_run_streams_events_and_captures_tokens() {
 }
 
 #[test]
+fn agy_run_streams_events_and_counts_only_this_runs_steps() {
+    let spec = fake_spec(Engine::Agy, "agy-ok", "ok gamma");
+    let events: Vec<Event> = pneuma::start(spec.clone()).unwrap().collect();
+
+    let total = Tokens { input: 11812, output: 116, cache_read: 7776, cache_write: 0 };
+    assert_eq!(events[0], Event::Session { id: AGY_CONVERSATION.into() });
+    assert_eq!(events[1], Event::Text { text: "Running it.".into() });
+    assert_eq!(events[3], Event::Tool { name: "run_command".into(), summary: "echo hi".into() });
+    assert_eq!(events[4], Event::Text { text: "done".into() });
+    let Some(Event::Done(done)) = events.last() else { panic!("no done event: {events:?}") };
+    assert_eq!(done.status, Status::Ok);
+    assert_eq!(done.final_text, "done");
+    assert_eq!((done.tokens, done.cost_usd), (total, None));
+    assert_eq!(done.session.as_deref(), Some(AGY_CONVERSATION));
+
+    let sent: serde_json::Value = serde_json::from_str(&recorded(&spec, "prompt.txt")).unwrap();
+    assert_eq!(sent["message"]["content"], format!("{PREAMBLE}\n\nok gamma"));
+    let args = recorded(&spec, "args.txt");
+    assert!(args.starts_with("--print=\n--input-format=stream-json\n"), "{args}");
+
+    let mut resumed = fake_spec(Engine::Agy, "agy-resume", "again");
+    resumed.resume = Some("0b0b0b0b-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+    resumed.model = Some("gemini-4-neon".into());
+    resumed.effort = Some("high".into());
+    let done = pneuma::run(resumed.clone()).unwrap();
+    assert_eq!((done.status, done.tokens), (Status::Ok, total));
+    assert_eq!(done.session, resumed.resume);
+    let args = recorded(&resumed, "args.txt");
+    let expected = "--model=gemini-4-neon\n--effort=high\n--conversation=0b0b0b0b-bbbb-4bbb-8bbb-bbbbbbbbbbbb\n";
+    assert!(args.ends_with(expected), "{args}");
+    assert!(!recorded(&resumed, "prompt.txt").contains(PREAMBLE));
+}
+
+#[test]
 fn engine_errors_end_the_run_failed_with_the_reason() {
     let claude = pneuma::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
     assert_eq!(claude.status, Status::Failed);
@@ -91,6 +126,11 @@ fn engine_errors_end_the_run_failed_with_the_reason() {
     let codex = pneuma::run(fake_spec(Engine::Codex, "codex-fail", "fail")).unwrap();
     assert_eq!(codex.status, Status::Failed);
     assert_eq!(codex.error.as_deref(), Some("usage limit reached"));
+
+    let agy = pneuma::run(fake_spec(Engine::Agy, "agy-fail", "fail")).unwrap();
+    assert_eq!(agy.status, Status::Failed);
+    assert_eq!(agy.error.as_deref(), Some("quota exhausted"));
+    assert_eq!(agy.session.as_deref(), Some(AGY_CONVERSATION));
 }
 
 #[test]
@@ -202,6 +242,7 @@ fn a_cli_off_its_subscription_login_is_refused_and_never_run() {
     for (engine, login) in [
         (Engine::ClaudeCode, "api"),
         (Engine::Codex, "api"),
+        (Engine::Agy, "api"),
         (Engine::ClaudeCode, "failing"),
         (Engine::Codex, "failing"),
     ] {
@@ -365,4 +406,10 @@ fn smoke_claude_code() {
 #[ignore = "calls the real Codex CLI"]
 fn smoke_codex() {
     smoke(Engine::Codex);
+}
+
+#[test]
+#[ignore = "calls the real agy CLI"]
+fn smoke_agy() {
+    smoke(Engine::Agy);
 }

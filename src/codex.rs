@@ -46,10 +46,7 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
 
 /// Codex has no system-prompt flag, so the system text goes in front of the prompt.
 pub(crate) fn stdin_text(spec: &RunSpec) -> String {
-    match spec.system_text() {
-        Some(system) => format!("{system}\n\n{}", spec.prompt),
-        None => spec.prompt.clone(),
-    }
+    spec.prompt_with_system()
 }
 
 /// A parser for this run, and a warning when a resumed session's earlier usage is unknown.

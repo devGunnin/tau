@@ -16,6 +16,7 @@ peers | wait ID | cancel ID | send ID|parent 'text' | inbox [--wait]";
 pub enum Engine {
     ClaudeCode,
     Codex,
+    Agy,
 }
 
 impl Engine {
@@ -23,6 +24,7 @@ impl Engine {
         match name {
             "claude-code" | "claude" => Some(Engine::ClaudeCode),
             "codex" => Some(Engine::Codex),
+            "agy" => Some(Engine::Agy),
             _ => None,
         }
     }
@@ -31,6 +33,7 @@ impl Engine {
         match self {
             Engine::ClaudeCode => "claude-code",
             Engine::Codex => "codex",
+            Engine::Agy => "agy",
         }
     }
 
@@ -39,6 +42,7 @@ impl Engine {
         match self {
             Engine::ClaudeCode => "claude",
             Engine::Codex => "codex",
+            Engine::Agy => "agy",
         }
     }
 }
@@ -68,7 +72,7 @@ pub struct RunSpec {
     pub resume: Option<String>,
     /// The process tree is stopped and the run ends `timed_out` after this long.
     pub time_limit: Option<Duration>,
-    /// Caller text added to the system prompt (Claude Code) or put before the prompt (Codex).
+    /// Caller text added to the system prompt (Claude Code) or put before the prompt (others).
     pub extra_system: Option<String>,
     /// The CLI binary to run instead of the one on `PATH`.
     #[serde(skip)]
@@ -130,6 +134,14 @@ impl RunSpec {
             text.push_str(extra);
         }
         Some(text)
+    }
+
+    /// For CLIs without a system-prompt flag: the system text goes in front of the prompt.
+    pub(crate) fn prompt_with_system(&self) -> String {
+        match self.system_text() {
+            Some(system) => format!("{system}\n\n{}", self.prompt),
+            None => self.prompt.clone(),
+        }
     }
 }
 

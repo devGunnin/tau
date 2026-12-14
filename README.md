@@ -1,24 +1,26 @@
 # pneuma
 
-A thin runner for the Claude Code and Codex CLIs. It starts the CLI headless, streams what
+A thin runner for the Claude Code, Codex and agy (Antigravity) CLIs. It starts the CLI headless, streams what
 the agent does as JSON lines, and reports tokens, cost and the session to resume. It stays
 out of the agent's way: no rules, no reminders, no extra tools, no permission prompts.
 
 Models are used only through the CLIs' own subscription login, and Pneuma never reads or
 writes credentials. Before each run it asks the CLI how it is logged in (`claude auth
-status`, `codex login status`) and refuses to run unless the answer is a successful report
+status`, `codex login status`, `agy login --status`) and refuses to run unless the answer is a successful report
 of the subscription login. It
 also withholds the variables that would switch a CLI to an API key or a cloud provider
 (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`,
-`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `OPENAI_API_KEY`, `CODEX_API_KEY`) and
-pins Codex to its built-in OpenAI provider.
+`CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `AGY_ADC_AUTH`) and
+pins Codex to its built-in OpenAI provider. agy counts only when it reports a Google OAuth
+sign-in.
 
 This command line and its output are what other tools build on (Agora among them): a
 breaking change to either needs their agreement first.
 
 ## Install
 
-Needs a Unix system, Rust 1.87 or newer, and `claude` and/or `codex` on `PATH`, logged in.
+Needs a Unix system, Rust 1.87 or newer, and `claude`, `codex` and/or `agy` on `PATH`, logged in.
 
 ```sh
 cargo install --path .
@@ -27,15 +29,15 @@ cargo install --path .
 ## CLI
 
 ```
-pneuma run --engine claude-code|codex --model M --effort X [--cwd D]
+pneuma run --engine claude-code|codex|agy --model M --effort X [--cwd D]
            [--detach [--after ID,ID]]
            [--resume SESSION] [--time-limit SECS] [--extra-system TEXT] PROMPT
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--engine` | `claude-code` or `codex`. Required. |
-| `--model` | Passed to the CLI as given. Required. |
+| `--engine` | `claude-code`, `codex` or `agy`. Required. |
+| `--model` | Passed to the CLI as given. Required. For agy, name the model without its effort suffix (`gemini-4-neon`, not `gemini-4-neon-high`): agy rejects both together. |
 | `--effort` | Required. Run `pneuma models` for example models and effort levels, available offline. |
 | `--cwd` | Where the agent works. Default: the current directory. |
 | `--resume` | The `session` of an earlier `done` line, to continue that conversation. |
@@ -60,7 +62,7 @@ Use `pneuma peers` to find runs and `pneuma send parent "update"` to reply. `pne
 consumes unread JSON lines. `inbox --wait [SECS]` and `wait ID... [--timeout SECS]` wait
 indefinitely unless given seconds. An expired inbox wait prints nothing. An expired run
 wait exits nonzero and leaves the runs alone. Parents receive completion messages.
-Claude Code also checks the inbox after tool calls. Codex can check it between steps.
+Claude Code also checks the inbox after tool calls. Codex and agy can check it between steps.
 
 `--detach` prints the id immediately. `--after` takes comma-separated ids. Work stays
 `pending` until all those engines succeed, or becomes `blocked` if any fails.
@@ -106,7 +108,7 @@ Foreground runs print one JSON object per line on stdout, ending with `done`.
 | --- | --- |
 | `session` | `id`: pass it to `--resume`. |
 | `text` | `text`: one complete message from the agent. |
-| `tool` | `name`, `summary`: the agent started a tool call. Claude Code names its tool (`Bash`); Codex names the kind of step (`command_execution`, `file_change`, ...). |
+| `tool` | `name`, `summary`: the agent started a tool call. Claude Code names its tool (`Bash`); Codex names the kind of step (`command_execution`, `file_change`, ...); agy names its tool (`run_command`). |
 | `usage` | `input`, `output`, `cache_read`, `cache_write`, `cost_usd`: running totals of this run so far. |
 | `done` | `status`, `final_text`, `tokens`, `cost_usd`, `seconds`, `session`, and `error` or `warning` when there is one. |
 
@@ -138,7 +140,7 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
   `total_tokens` sums all four counts across this run and descendants. `total_cost_usd`
   sums reported costs only and is null when none are known.
 - `cost_usd` is the figure Claude Code reports (its list-price equivalent, not a charge on a
-  subscription). It is `null` for Codex, which reports none, and for a Claude Code run that
+  subscription). It is `null` for Codex and agy, which report none, and for a Claude Code run that
   was stopped before its result.
 - Claude Code streams changes in usage per assistant message ID, including between results.
   Each result reconciles the counters against all-model totals where available, then against
@@ -149,6 +151,8 @@ A bad run command line exits 2 with a message on stderr and prints no JSON.
   missing or incomplete, `warning` says which numbers are affected. Without a resume
   baseline, session totals appear only in `done` with the R7 warning. They are omitted
   from `usage` so a client that loses `done` cannot mistake them for this run's tokens.
+- agy reports usage per model call; Pneuma sums those. Its turn result reports the whole
+  conversation, earlier runs included, so it is not used. Thinking counts as `output`.
 
 ### Stopping
 
@@ -186,16 +190,22 @@ claude -p --output-format stream-json --verbose --dangerously-skip-permissions
 codex exec [resume] --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
        -c model_provider="openai" -c features.multi_agent=false -c features.multi_agent_v2=false
        -m M -c model_reasoning_effort="X" [SESSION] -
+agy --print= --input-format=stream-json --output-format=stream-json
+    --dangerously-skip-permissions --model=M --effort=X [--conversation=S]
 ```
+
+agy takes the prompt as one `stream-json` message on stdin.
 
 Permissions and the sandbox are bypassed. Pneuma does not sandbox: choose `--cwd`, the
 user and the machine with that in mind.
 
-Native subagents are disabled so both engines use the same explicit helper choices.
+Native subagents are disabled for Claude Code and Codex so they use the same explicit
+helper choices. agy 1.5.30 has no verified way to turn off its subagent tools, so they stay
+available.
 A new session gets a short instruction to work unattended and report back. On a bus,
 it also gets a list of optional helper and messaging commands.
 `--extra-system` follows it in the system prompt for Claude Code or before the task for
-Codex. A resumed session skips the preamble.
+Codex and agy. A resumed session skips the preamble.
 
 The CLIs' own configuration (CLAUDE.md, AGENTS.md, hooks, MCP servers, plugins) applies
 as it would in a terminal. Pneuma does not touch it.
@@ -255,7 +265,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Tests run against the fake CLIs in `tests/fake` and call no model. Two ignored smoke tests
+Tests run against the fake CLIs in `tests/fake` and call no model. Ignored smoke tests
 run a real prompt and a resume on each CLI, using your login:
 
 ```sh
