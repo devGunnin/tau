@@ -470,8 +470,7 @@ impl Driver {
 
     /// Handles output until the CLI exits. Returns why Tau ended it, if it did.
     fn pump_until_exit(&mut self, launch: Launch<'_>) -> (Option<Ending>, io::Result<ExitStatus>) {
-        let mut forced = false;
-        let mut ending = None;
+        let (mut forced, mut ending) = (false, None);
         // A limit too far off to represent is no limit at all.
         let limit = self.time_limit.and_then(|limit| self.started.checked_add(limit));
         // `settle` ends a CLI that outlives its result; `wake` escalates a stop under way.
@@ -503,8 +502,9 @@ impl Driver {
                     wake = Some(self.terminate(&launch));
                 }
                 Err(RecvTimeoutError::Timeout) if ending.is_none() => {
-                    let settled = settle.is_some_and(|at| at <= Instant::now());
-                    assert!(settled || limit.is_some(), "only a deadline can time out");
+                    // The selected deadline decides, not a late wake: the limit wins a tie.
+                    let settled = next != limit;
+                    assert!(next.is_some(), "only a deadline can time out");
                     let timed_out = Ending::Stopped(Status::TimedOut);
                     ending = Some(if settled { Ending::Finished } else { timed_out });
                     wake = Some(self.terminate(&launch));

@@ -127,6 +127,29 @@ fn sigint_cancels_too_and_the_time_limit_exits_124() {
 }
 
 #[test]
+fn a_late_wake_after_an_earlier_time_limit_still_times_out() {
+    let test = "cli-late-wake";
+    let args = ["--engine", "claude-code", "--model", "m", "--time-limit", "1", "background"];
+    let mut child = tau(test, &args).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let priced = lines
+        .by_ref()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .find(|event: &Event| matches!(event, Event::Usage { cost_usd: Some(_), .. }));
+    assert!(priced.is_some(), "the result's usage never arrived");
+    // Tau sleeps through both the time limit and the end of its grace after the result.
+    send_signal(child.id(), "-STOP");
+    std::thread::sleep(Duration::from_millis(2300));
+    send_signal(child.id(), "-CONT");
+    let last = lines.map(Result::unwrap).last().unwrap();
+    let Event::Done(done) = serde_json::from_str(&last).unwrap() else { panic!("{last}") };
+    assert_eq!(done.status, Status::TimedOut, "{done:?}");
+    assert_eq!(child.wait().unwrap().code(), Some(124));
+    let grandchild = recorded_pid(&scratch_path(test), "grandchild.pid");
+    wait_until(|| !is_alive(grandchild));
+}
+
+#[test]
 fn a_codex_run_cut_short_takes_its_tokens_from_the_session_record() {
     let test = "cli-codex-cut-short";
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-home"));
