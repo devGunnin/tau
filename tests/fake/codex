@@ -93,5 +93,7 @@ case $mode in
     else
       echo '{"type":"turn.completed","usage":{"input_tokens":30025,"cached_input_tokens":26368,"cache_write_input_tokens":0,"output_tokens":45,"reasoning_output_tokens":0}}'
     fi
+    # Gives its result, then waits for what it left running.
+    if [ "$mode" = detach-linger ]; then wait; fi
     ;;
 esac

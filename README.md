@@ -120,7 +120,7 @@ Foreground runs print one JSON object per line on stdout, ending with `done`.
 
 | `status` | Exit code | Meaning |
 | --- | --- | --- |
-| `ok` | 0 | The CLI finished its turn and exited cleanly. |
+| `ok` | 0 | The CLI finished its turn and exited cleanly, or Tau ended it after a successful result. |
 | `failed` | 1 | The CLI reported an error, crashed, could not be started, or is not on its subscription login. `error` says why. |
 | `timed_out` | 124 | `--time-limit` passed and Tau stopped the run. |
 | `cancelled` | 130 | Tau received SIGINT, SIGTERM or SIGHUP and stopped the run. |
@@ -167,6 +167,12 @@ During the login check, the status command's process group gets SIGKILL immediat
 `done` is still printed, also when the signal comes before the CLI was started: while the
 prompt is read or the login is checked. Closing stdout during a run cancels it when
 Tau next writes.
+
+A run ends with its turn's result. If the CLI is still running 2 seconds after a result,
+for example Claude Code waiting on a background command the agent started, Tau stops
+its tree the way it stops a cancelled run. Whatever the agent left running ends with it,
+so a background command that would finish later starts no further turn. `done` reports
+the agent's result as usual.
 
 By default a background process can outlive a clean exit, and changing groups or
 sessions can escape cancellation. On Linux, use `tau serve --cleanup tree` to

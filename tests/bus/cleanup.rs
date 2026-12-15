@@ -257,7 +257,8 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
         let bystander = format!("{engine}-bystander");
         bus.run_on(&dir, &bystander, engine, "detach-hang");
         let kept = detached(&dir.join(&bystander));
-        for (outcome, status) in [("ok", "ok"), ("fail", "failed"), ("hang", "cancelled")] {
+        let outcomes = [("ok", "ok"), ("linger", "ok"), ("fail", "failed"), ("hang", "cancelled")];
+        for (outcome, status) in outcomes {
             let id = format!("{engine}-{outcome}");
             bus.run_on(&dir, &id, engine, &format!("detach-{outcome}"));
             let started = detached(&dir.join(&id));
