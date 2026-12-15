@@ -39,10 +39,14 @@ pub(crate) struct TurnResults {
 }
 
 impl TurnResults {
-    pub fn success(&mut self, report: String) {
+    pub fn report(&mut self, report: String) {
         if !report.trim().is_empty() {
             self.reports.push(report);
         }
+    }
+
+    pub fn success(&mut self, report: String) {
+        self.report(report);
         self.verdict = Some(Ok(()));
     }
 
