@@ -26,8 +26,9 @@ The script checks both SHA-256 sums before replacing either binary in
 `~/.local/bin`. It needs `curl` and either `sha256sum` or `shasum`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/devGunnin/aeon/v0.1.0/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+script=$(curl -fsSL https://raw.githubusercontent.com/devGunnin/aeon/v0.1.0/install.sh) &&
+  sh -c "$script" &&
+  export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Add the `export` line to your shell profile to keep it across sessions.
