@@ -117,6 +117,19 @@ fn agy_run_streams_events_and_counts_only_this_runs_steps() {
 }
 
 #[test]
+fn a_run_ends_soon_after_its_result_and_stops_what_the_agent_left_running() {
+    let spec = fake_spec(Engine::ClaudeCode, "claude-background", "background job");
+    let started = Instant::now();
+    let done = tau::run(spec.clone()).unwrap();
+    // The background sleep would hold the CLI for 30s, and the time limit is 15s.
+    assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+    assert_eq!((done.status, done.error), (Status::Ok, None));
+    assert_eq!(done.final_text, "reply: background job");
+    let leftover = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
+    wait_until(|| !is_alive(leftover));
+}
+
+#[test]
 fn engine_errors_end_the_run_failed_with_the_reason() {
     let claude = tau::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
     assert_eq!(claude.status, Status::Failed);

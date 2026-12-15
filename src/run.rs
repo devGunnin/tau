@@ -24,6 +24,8 @@ use crate::spec::{Engine, Error, RunSpec};
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// How long to wait for the output pipes to close once the CLI has exited.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How long a CLI may outlive its turn's result before Tau stops it and what it left running.
+const RESULT_GRACE: Duration = Duration::from_secs(2);
 /// How much stderr and unparsed stdout is kept to explain a failure.
 const DIAGNOSTICS_BYTES: usize = 4096;
 
@@ -60,6 +62,14 @@ pub(crate) trait Parser: Send {
     fn late_usage(&self, _session: Option<&str>) -> Result<Option<Tokens>, String> {
         Ok(None)
     }
+}
+
+/// Why Tau ended the CLI instead of waiting for it to exit by itself.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// The turn's result was in, but the CLI kept running, e.g. waiting on a background shell.
+    Finished,
+    Stopped(Status),
 }
 
 enum Msg {
@@ -431,13 +441,13 @@ impl Driver {
     }
 
     fn run(mut self, launch: Launch<'_>) {
-        let (stopped, exit) = self.pump_until_exit(launch);
+        let (ending, exit) = self.pump_until_exit(launch);
         self.drain_output();
         let late = self.parser.late_usage(self.session.as_deref());
         if let Ok(Some(tokens)) = &late {
             self.publish(Event::Usage { tokens: *tokens, cost_usd: None });
         }
-        let mut done = self.finish(stopped, exit);
+        let mut done = self.finish(ending, exit);
         if let Err(problem) = late {
             // Aeon recognizes cumulative Codex counts by the suffix of the baseline warning.
             done.warning = Some(match done.warning {
@@ -458,16 +468,18 @@ impl Driver {
         let _ = self.events.send(Event::Done(done));
     }
 
-    /// Handles output until the CLI exits. Returns why Tau stopped it, if it did.
-    fn pump_until_exit(&mut self, launch: Launch<'_>) -> (Option<Status>, io::Result<ExitStatus>) {
+    /// Handles output until the CLI exits. Returns why Tau ended it, if it did.
+    fn pump_until_exit(&mut self, launch: Launch<'_>) -> (Option<Ending>, io::Result<ExitStatus>) {
         let mut forced = false;
-        let mut stopped = None;
-        // When to act without being told to: the time limit, then the end of the grace.
+        let mut ending = None;
         // A limit too far off to represent is no limit at all.
-        let mut wake = self.time_limit.and_then(|limit| self.started.checked_add(limit));
+        let limit = self.time_limit.and_then(|limit| self.started.checked_add(limit));
+        // `settle` ends a CLI that outlives its result; `wake` escalates a stop under way.
+        let (mut settle, mut wake) = (None, None);
         loop {
+            let next = if ending.is_none() { limit.into_iter().chain(settle).min() } else { wake };
             // The clock is checked before the queue: steady output must not put off a limit.
-            let msg = match wake {
+            let msg = match next {
                 Some(at) => receive_until(&self.inbox, at),
                 None => self.inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -479,23 +491,26 @@ impl Driver {
                         Ok(_) => problem,
                         Err(err) => format!("{problem}; could not stop supervisor: {err}"),
                     };
-                    return (stopped, Err(io::Error::other(error)));
+                    return (ending, Err(io::Error::other(error)));
                 }
                 Ok(Msg::WatchFailed(problem)) => {
                     self.group_lost = true;
                     self.note(&problem);
                     break;
                 }
-                Ok(Msg::Cancel) if stopped.is_none() => {
-                    stopped = Some(Status::Cancelled);
+                Ok(Msg::Cancel) if ending.is_none() => {
+                    ending = Some(Ending::Stopped(Status::Cancelled));
                     wake = Some(self.terminate(&launch));
                 }
-                Err(RecvTimeoutError::Timeout) if stopped.is_none() => {
-                    stopped = Some(Status::TimedOut);
+                Err(RecvTimeoutError::Timeout) if ending.is_none() => {
+                    let settled = settle.is_some_and(|at| at <= Instant::now());
+                    assert!(settled || limit.is_some(), "only a deadline can time out");
+                    let timed_out = Ending::Stopped(Status::TimedOut);
+                    ending = Some(if settled { Ending::Finished } else { timed_out });
                     wake = Some(self.terminate(&launch));
                 }
                 Err(RecvTimeoutError::Timeout) if forced => {
-                    return (stopped, launch.kill_unresponsive());
+                    return (ending, launch.kill_unresponsive());
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.signal(&launch, libc::SIGKILL);
@@ -505,17 +520,34 @@ impl Driver {
                 Err(RecvTimeoutError::Disconnected) => {
                     unreachable!("the exit watcher reports before it hangs up")
                 }
-                Ok(other) => self.absorb(other),
+                Ok(other) => {
+                    self.absorb(other);
+                    settle = self.settle_after_result(settle);
+                }
             }
         }
-        if stopped.is_some() && !launch.supervised() {
+        let exit = self.reap(launch, ending.is_some());
+        (ending, exit)
+    }
+
+    /// When to end a CLI that keeps running after its turn's result, starting at the result.
+    fn settle_after_result(&self, settle: Option<Instant>) -> Option<Instant> {
+        // A Codex turn that starts after a result clears the verdict again.
+        self.parser.turns().verdict.as_ref()?;
+        let settle = settle.unwrap_or_else(|| Instant::now() + RESULT_GRACE);
+        assert!(settle <= Instant::now() + RESULT_GRACE, "a later line cannot defer the end");
+        Some(settle)
+    }
+
+    /// Collects the exit, first killing what an ended CLI left in its group.
+    fn reap(&mut self, launch: Launch<'_>, ended: bool) -> io::Result<ExitStatus> {
+        if ended && !launch.supervised() {
             self.signal(&launch, libc::SIGKILL);
         }
-        let exit = launch.wait_with_cleanup_warning().map(|(exit, warning)| {
+        launch.wait_with_cleanup_warning().map(|(exit, warning)| {
             self.cleanup_warning = warning;
             exit
-        });
-        (stopped, exit)
+        })
     }
 
     /// Asks the process tree to stop and returns when to kill it if it has not.
@@ -609,15 +641,17 @@ impl Driver {
         let _ = self.events.send(event);
     }
 
-    fn finish(&self, stopped: Option<Status>, exit: io::Result<ExitStatus>) -> Done {
+    fn finish(&self, ending: Option<Ending>, exit: io::Result<ExitStatus>) -> Done {
         let verdict = self.parser.verdict();
-        let (status, error) = match (stopped, &exit, verdict) {
-            (Some(status), ..) => {
+        let (status, error) = match (ending, &exit, verdict) {
+            (Some(Ending::Stopped(status)), ..) => {
                 let detail = exit.as_ref().err().map(ToString::to_string);
                 (status, stopped_error(status, self.time_limit, detail))
             }
             (None, Ok(exit), Some(Ok(_))) if exit.success() => (Status::Ok, None),
-            (None, ..) => (Status::Failed, Some(self.failure(&exit, verdict))),
+            // Tau ended the CLI after its result, so the exit status says nothing about the turn.
+            (Some(Ending::Finished), Ok(_), Some(Ok(_))) => (Status::Ok, None),
+            _ => (Status::Failed, Some(self.failure(&exit, verdict))),
         };
         let final_text = self.parser.turns().final_text(&self.last_text);
         Done {

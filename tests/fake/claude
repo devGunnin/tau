@@ -197,6 +197,18 @@ tree-child')
     sleep 30 &
     wait
     ;;
+  detach-linger)
+    detach
+    complete
+    wait
+    ;;
+  background)
+    # Like Claude Code, it gives its result, then waits for a background shell to end.
+    sleep 30 &
+    echo $! > grandchild.pid
+    complete
+    wait
+    ;;
   linger)
     # The background process inherits stdout and stderr and outlives a clean exit.
     sleep 20 &
