@@ -208,11 +208,20 @@ mod tests {
         assert_eq!(claude_problem(token), None);
         let token_cloud = r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"bedrock"}"#;
         assert!(claude_problem(token_cloud).is_some());
+        let token_out =
+            r#"{"loggedIn":false,"authMethod":"oauth_token","apiProvider":"firstParty"}"#;
+        assert_eq!(claude_problem(token_out).as_deref(), Some("reports no login"));
         let out = r#"{"loggedIn":false,"authMethod":"claude.ai","apiProvider":"firstParty"}"#;
         assert_eq!(claude_problem(out).as_deref(), Some("reports no login"));
         let key = r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","email":"a@b.c"}"#;
         let problem = claude_problem(key).unwrap();
         assert_eq!(problem, "reports login api_key on provider firstParty");
+        let helper =
+            r#"{"loggedIn":true,"authMethod":"api_key_helper","apiProvider":"firstParty"}"#;
+        assert_eq!(
+            claude_problem(helper).as_deref(),
+            Some("reports login api_key_helper on provider firstParty")
+        );
         let cloud = r#"{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}"#;
         assert!(claude_problem(cloud).unwrap().ends_with("third_party on provider bedrock"));
         assert_eq!(claude_problem("not json").as_deref(), Some("reports no login"));
