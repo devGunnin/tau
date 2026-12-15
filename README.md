@@ -258,8 +258,6 @@ for event in run {
 ## Limits
 
 - Unix only.
-- A Claude Code login by long-lived token (`claude setup-token`) is refused: only the
-  `claude.ai` login counts as the subscription.
 - A library host must let Tau reap the children it starts. Ignoring SIGCHLD or
   independently waiting for those children can release their PIDs early. The
   `tau` binary resets SIGCHLD for itself.

@@ -217,12 +217,12 @@ fn usage_errors_exit_2_and_print_no_json() {
 fn api_keys_are_not_passed_to_the_cli() {
     let test = "cli-env";
     let fakes = scratch("cli-env-bin");
-    // Records which of three names are set, for the login check and for the run: no values.
+    // Records which names are set, for the login check and for the run: never values.
     let script = r#"#!/bin/sh
-for name in ANTHROPIC_API_KEY OPENAI_API_KEY TAU_TEST_MARKER; do
+for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY TAU_TEST_MARKER; do
   eval "[ -n \"\${$name+set}\" ]" && echo "$1 $name" >> seen.txt
 done
-[ "$1" = auth ] && echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' && exit 0
+[ "$1" = auth ] && echo '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}' && exit 0
 cat > /dev/null
 "#;
     fs::write(fakes.join("claude"), script).unwrap();
@@ -230,13 +230,26 @@ cat > /dev/null
     assert!(chmod.success());
     let mut command = tau(test, &["--engine", "claude-code", "--model", "m", "ok"]);
     let path = format!("{}:{}", fakes.display(), env::var("PATH").unwrap());
-    command.env("PATH", path).env("ANTHROPIC_API_KEY", "sk-test").env("OPENAI_API_KEY", "sk-test");
+    command
+        .env("PATH", path)
+        .env("ANTHROPIC_API_KEY", "sk-test")
+        .env("ANTHROPIC_AUTH_TOKEN", "sk-auth-test")
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "sk-oat-test")
+        .env("OPENAI_API_KEY", "sk-test");
     let output = command.env("TAU_TEST_MARKER", "kept").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
 
     let seen = fs::read_to_string(scratch_path(test).join("seen.txt")).unwrap();
     let names: Vec<&str> = seen.lines().collect();
-    assert_eq!(names, ["auth TAU_TEST_MARKER", "-p TAU_TEST_MARKER"]);
+    assert_eq!(
+        names,
+        [
+            "auth CLAUDE_CODE_OAUTH_TOKEN",
+            "auth TAU_TEST_MARKER",
+            "-p CLAUDE_CODE_OAUTH_TOKEN",
+            "-p TAU_TEST_MARKER",
+        ]
+    );
 }
 
 #[test]

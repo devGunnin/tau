@@ -89,7 +89,7 @@ fn claude_problem(stdout: &str) -> Option<String> {
     }
     let method = status["authMethod"].as_str().unwrap_or("unknown");
     let provider = status["apiProvider"].as_str().unwrap_or("unknown");
-    let on_subscription = method == "claude.ai" && provider == "firstParty";
+    let on_subscription = matches!(method, "claude.ai" | "oauth_token") && provider == "firstParty";
     (!on_subscription).then(|| format!("reports login {method} on provider {provider}"))
 }
 
@@ -201,14 +201,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_must_be_logged_in_on_claude_ai_and_first_party() {
+    fn claude_must_be_logged_in_on_claude_ai_or_a_setup_token_and_first_party() {
         let ok = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#;
         assert_eq!(claude_problem(ok), None);
+        let token = r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#;
+        assert_eq!(claude_problem(token), None);
+        let token_cloud = r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"bedrock"}"#;
+        assert!(claude_problem(token_cloud).is_some());
+        let token_out =
+            r#"{"loggedIn":false,"authMethod":"oauth_token","apiProvider":"firstParty"}"#;
+        assert_eq!(claude_problem(token_out).as_deref(), Some("reports no login"));
         let out = r#"{"loggedIn":false,"authMethod":"claude.ai","apiProvider":"firstParty"}"#;
         assert_eq!(claude_problem(out).as_deref(), Some("reports no login"));
         let key = r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","email":"a@b.c"}"#;
         let problem = claude_problem(key).unwrap();
         assert_eq!(problem, "reports login api_key on provider firstParty");
+        let helper =
+            r#"{"loggedIn":true,"authMethod":"api_key_helper","apiProvider":"firstParty"}"#;
+        assert_eq!(
+            claude_problem(helper).as_deref(),
+            Some("reports login api_key_helper on provider firstParty")
+        );
         let cloud = r#"{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}"#;
         assert!(claude_problem(cloud).unwrap().ends_with("third_party on provider bedrock"));
         assert_eq!(claude_problem("not json").as_deref(), Some("reports no login"));
