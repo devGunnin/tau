@@ -21,11 +21,32 @@ Breaking changes to either need their agreement first.
 
 ## Install
 
-Needs a Unix system, Rust 1.87 or newer, and `claude`, `codex` and/or `agy` on `PATH`, logged in.
+On Linux x86_64 (glibc) or macOS arm64, install Aeon and Tau v0.1.0 together.
+The script checks both SHA-256 sums before replacing either binary in
+`~/.local/bin`. It needs `curl` and either `sha256sum` or `shasum`.
 
 ```sh
-cargo install --path .
+script=$(curl -fsSL https://raw.githubusercontent.com/devGunnin/aeon/v0.1.0/install.sh) &&
+  sh -c "$script" &&
+  export PATH="$HOME/.local/bin:$PATH"
 ```
+
+Add the `export` line to your shell profile to keep it across sessions.
+To build Tau alone from source on Unix, use Rust 1.87+ and
+`cargo install --locked --path .`.
+
+## Quickstart
+
+Run `tau models` offline to see model names and effort levels. For a live run,
+install and sign in to Claude Code, Codex or agy on `PATH`. In a trusted checkout,
+try this with a Claude subscription that includes the selected model.
+
+```sh
+tau models
+tau run --engine claude-code --model claude-sonnet-5-5 --effort medium 'Summarize this repository'
+```
+
+The command streams JSON lines and ends with a `done` event.
 
 ## CLI
 
