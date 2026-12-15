@@ -209,6 +209,16 @@ tree-child')
     complete
     wait
     ;;
+  resumed)
+    printf '{"type":"system","subtype":"task_notification","status":"stopped","reason":"unfinished_at_resume","session_id":"%s"}\n' "$session"
+    init
+    printf '{"type":"result","subtype":"success","num_turns":0,"result":"","session_id":"%s","total_cost_usd":0,"origin":{"kind":"task-notification"},"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{}}\n' "$session"
+    init
+    sleep 3
+    tool_call
+    answer "reply: $prompt"
+    result "reply: $prompt"
+    ;;
   linger)
     # The background process inherits stdout and stderr and outlives a clean exit.
     sleep 20 &

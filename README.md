@@ -168,11 +168,12 @@ During the login check, the status command's process group gets SIGKILL immediat
 prompt is read or the login is checked. Closing stdout during a run cancels it when
 Tau next writes.
 
-A run ends with its turn's result. If the CLI is still running 2 seconds after a result,
-for example Claude Code waiting on a background command the agent started, Tau stops
-its tree the way it stops a cancelled run. Whatever the agent left running ends with it,
-so a background command that would finish later starts no further turn. `done` reports
-the agent's result as usual.
+After the prompt's turn finishes, the CLI gets 2 seconds to exit. A new turn clears that
+deadline until the turn finishes. On resume, Claude Code can process notifications for
+previously stopped tasks before it runs the prompt. Those results leave the run open
+for the prompt's turn. If the CLI outlives the deadline, for example while waiting on a
+background command, Tau stops its tree the way it stops a cancelled run. Whatever the
+agent left running ends with it. `done` reports the agent's result.
 
 By default a background process can outlive a clean exit, and changing groups or
 sessions can escape cancellation. On Linux, use `tau serve --cleanup tree` to

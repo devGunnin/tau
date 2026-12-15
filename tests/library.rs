@@ -130,6 +130,18 @@ fn a_run_ends_soon_after_its_result_and_stops_what_the_agent_left_running() {
 }
 
 #[test]
+fn a_resumed_claude_run_waits_for_the_prompt_result_after_task_notifications() {
+    let mut spec = fake_spec(Engine::ClaudeCode, "claude-resumed", "resumed work");
+    spec.resume = Some(CLAUDE_SESSION.into());
+    let done = tau::run(spec).unwrap();
+
+    assert_eq!((done.status, done.error), (Status::Ok, None));
+    assert_eq!(done.final_text, "reply: resumed work");
+    let total = Tokens { input: 4, output: 80, cache_read: 200, cache_write: 20 };
+    assert_eq!((done.tokens, done.cost_usd), (total, Some(0.0125)));
+}
+
+#[test]
 fn engine_errors_end_the_run_failed_with_the_reason() {
     let claude = tau::run(fake_spec(Engine::ClaudeCode, "claude-fail", "fail")).unwrap();
     assert_eq!(claude.status, Status::Failed);

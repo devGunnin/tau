@@ -532,8 +532,8 @@ impl Driver {
 
     /// When to end a CLI that keeps running after its turn's result, starting at the result.
     fn settle_after_result(&self, settle: Option<Instant>) -> Option<Instant> {
-        // A Codex turn that starts after a result clears the verdict again.
-        self.parser.turns().verdict.as_ref()?;
+        // The parser can withhold a verdict when another turn is due or already active.
+        self.parser.verdict()?;
         let settle = settle.unwrap_or_else(|| Instant::now() + RESULT_GRACE);
         assert!(settle <= Instant::now() + RESULT_GRACE, "a later line cannot defer the end");
         Some(settle)
