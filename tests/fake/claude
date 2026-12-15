@@ -218,6 +218,11 @@ tree-child')
     tool_call
     answer "reply: $prompt"
     result "reply: $prompt"
+    # A leftover command can trigger another init after the prompt has finished.
+    init
+    sleep 30 &
+    echo $! > grandchild.pid
+    wait
     ;;
   linger)
     # The background process inherits stdout and stderr and outlives a clean exit.

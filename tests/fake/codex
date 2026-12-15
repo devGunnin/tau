@@ -50,6 +50,10 @@ case $mode in
   replay)
     exec cat replay.jsonl
     ;;
+  reconnect)
+    echo '{"type":"error","message":"Reconnecting... 1/5"}'
+    sleep 3
+    ;;
   tree-child)
     env | grep '^TAU_' > env.txt
     tau send parent ping || exit 9

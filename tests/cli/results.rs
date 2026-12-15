@@ -49,6 +49,38 @@ fn claude_reports_and_live_usage_survive_later_results() {
 }
 
 #[test]
+fn claude_exiting_after_only_a_task_notification_fails_with_usage() {
+    let records = [
+        r#"{"type":"system","subtype":"init"}"#,
+        r#"{"type":"result","origin":{"kind":"task-notification"},"result":"Task stopped","usage":{"output_tokens":2},"total_cost_usd":0.01}"#,
+    ];
+    let output = replay("cli-claude-notification-only", "claude-code", &records).output().unwrap();
+    let result = done(&output);
+
+    assert!(!output.status.success());
+    assert_eq!(result.status, Status::Failed);
+    assert!(result.error.unwrap().contains("claude ended without a result"));
+    assert_eq!(result.final_text, "Task stopped");
+    assert_eq!((result.tokens.output, result.cost_usd), (2, Some(0.01)));
+}
+
+#[test]
+fn claude_waiting_after_a_task_notification_honors_the_requested_time_limit() {
+    let test = "cli-claude-notification-wait";
+    let args = ["--engine", "claude-code", "--model", "m", "--time-limit", "4", "replay-wait"];
+    let mut cmd = tau(test, &args);
+    let record =
+        r#"{"type":"result","origin":{"kind":"task-notification"},"usage":{"output_tokens":2}}"#;
+    fs::write(scratch_path(test).join("replay.jsonl"), format!("{record}\n")).unwrap();
+    let output = cmd.output().unwrap();
+    let result = done(&output);
+
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(result.status, Status::TimedOut);
+    assert_eq!(result.tokens.output, 2);
+}
+
+#[test]
 fn a_client_can_cancel_on_live_usage_between_claude_results() {
     let test = "cli-claude-live-guard";
     let args = ["--engine", "claude-code", "--model", "m", "--time-limit", "5", "replay-wait"];

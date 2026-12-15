@@ -133,12 +133,24 @@ fn a_run_ends_soon_after_its_result_and_stops_what_the_agent_left_running() {
 fn a_resumed_claude_run_waits_for_the_prompt_result_after_task_notifications() {
     let mut spec = fake_spec(Engine::ClaudeCode, "claude-resumed", "resumed work");
     spec.resume = Some(CLAUDE_SESSION.into());
-    let done = tau::run(spec).unwrap();
+    let done = tau::run(spec.clone()).unwrap();
 
     assert_eq!((done.status, done.error), (Status::Ok, None));
     assert_eq!(done.final_text, "reply: resumed work");
     let total = Tokens { input: 4, output: 80, cache_read: 200, cache_write: 20 };
     assert_eq!((done.tokens, done.cost_usd), (total, Some(0.0125)));
+    let leftover = recorded_pid(spec.cwd.as_ref().unwrap(), "grandchild.pid");
+    wait_until(|| !is_alive(leftover));
+}
+
+#[test]
+fn codex_can_reconnect_and_finish_after_a_stream_error() {
+    let spec = fake_spec(Engine::Codex, "codex-reconnect", "reconnect");
+    let done = tau::run(spec).unwrap();
+
+    assert_eq!((done.status, done.error), (Status::Ok, None));
+    assert_eq!(done.final_text, "reply: reconnect");
+    assert_eq!(done.tokens.output, 45);
 }
 
 #[test]

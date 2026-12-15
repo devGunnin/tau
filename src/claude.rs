@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::event::{Event, Tokens};
-use crate::run::{Parser, TurnResults, Verdict};
+use crate::run::{Parser, TurnResults};
 use crate::spec::RunSpec;
 
 pub(crate) const SUMMARY_CHARS: usize = 200;
@@ -38,7 +38,6 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct Claude {
     session_seen: bool,
-    prompt_result_seen: bool,
     /// Kept across results so a repeated message block contributes only its change.
     by_message: HashMap<String, Tokens>,
     checkpoint: Tokens,
@@ -57,7 +56,6 @@ impl Parser for Claude {
             events.push(Event::Session { id: id.into() });
         }
         match line["type"].as_str() {
-            Some("system") if top_level && line["subtype"] == "init" => self.turns.verdict = None,
             Some("assistant") => self.assistant(&line["message"], &mut events),
             Some("result") if top_level => self.result(line, &mut events),
             _ => {}
@@ -67,10 +65,6 @@ impl Parser for Claude {
 
     fn turns(&self) -> &TurnResults {
         &self.turns
-    }
-
-    fn verdict(&self) -> Option<&Verdict> {
-        if self.prompt_result_seen { self.turns.verdict.as_ref() } else { None }
     }
 }
 
@@ -104,10 +98,14 @@ impl Claude {
     fn result(&mut self, line: &Value, events: &mut Vec<Event>) {
         debug_assert_eq!(line["type"], "result");
         debug_assert!(line["parent_tool_use_id"].is_null(), "only main turns reconcile usage");
-        // On resume, Claude can finish a task-notification turn before running the prompt.
-        self.prompt_result_seen |= line["origin"]["kind"] != "task-notification";
+        let notification = line["origin"]["kind"] == "task-notification";
+        let failed = line["is_error"].as_bool() == Some(true);
         let text = line["result"].as_str().unwrap_or_default();
-        if line["is_error"].as_bool() == Some(true) {
+        if notification {
+            if !failed {
+                self.turns.report(text.into());
+            }
+        } else if failed {
             let subtype = line["subtype"].as_str().unwrap_or("error");
             self.turns.verdict =
                 Some(Err(if text.is_empty() { subtype.into() } else { text.into() }));
@@ -257,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_results_preserve_usage_without_completing_a_pending_prompt() {
+    fn notification_results_preserve_usage_without_changing_the_prompt_verdict() {
         let mut parser = Claude::default();
         let init = json!({"type": "system", "subtype": "init"});
         let notification = json!({
@@ -272,15 +270,22 @@ mod tests {
         assert!(parser.verdict().is_none());
 
         parser.feed(&init);
-        parser.feed(&json!({"type": "result", "result": "done"}));
+        parser.feed(&json!({"type": "result", "result": "done", "num_turns": 0}));
         assert_eq!(parser.verdict(), Some(&Ok(())));
         parser.feed(&init);
-        assert!(parser.verdict().is_none(), "a new turn reopens the run");
+        assert_eq!(parser.verdict(), Some(&Ok(())));
+        parser.feed(&json!({
+            "type": "result", "is_error": true, "origin": {"kind": "task-notification"},
+        }));
+        assert_eq!(parser.verdict(), Some(&Ok(())));
+
+        let failed = Err("prompt failed".into());
+        parser.feed(&json!({"type": "result", "is_error": true, "result": "prompt failed"}));
         assert_eq!(
             parser.feed(&notification),
             [Event::Usage { tokens: usage(0, 4, 0, 0), cost_usd: None }]
         );
-        assert_eq!(parser.verdict(), Some(&Ok(())));
+        assert_eq!(parser.verdict(), Some(&failed));
     }
 
     #[test]
