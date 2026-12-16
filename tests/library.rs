@@ -78,7 +78,8 @@ fn codex_run_streams_events_and_captures_tokens() {
     assert_eq!(recorded(&spec, "prompt.txt"), format!("{PREAMBLE}\n\nBe terse.\n\nok beta"));
     let args = recorded(&spec, "args.txt");
     let fixed = "exec\n--json\n--dangerously-bypass-approvals-and-sandbox\n\
-                 --skip-git-repo-check\n-c\nmodel_provider=\"openai\"\n-c\nfeatures.multi_agent=false\n-c\nfeatures.multi_agent_v2=false\n-\n";
+                 --skip-git-repo-check\n-c\nmodel_provider=\"openai\"\n-c\nagents.enabled=false\n\
+                 -c\nfeatures.multi_agent=false\n-c\nfeatures.multi_agent_v2=false\n-\n";
     assert_eq!(args, fixed);
 }
 

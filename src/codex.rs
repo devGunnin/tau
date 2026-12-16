@@ -32,6 +32,9 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
         "--skip-git-repo-check",
         "-c",
         "model_provider=\"openai\"",
+        // Codex 0.178 can enable native agents from the model catalog despite both feature flags.
+        "-c",
+        "agents.enabled=false",
         "-c",
         "features.multi_agent=false",
         "-c",
@@ -367,38 +370,35 @@ mod tests {
         let mut spec = RunSpec::new(Engine::Codex, "do it");
         let bypass = "--dangerously-bypass-approvals-and-sandbox";
         let provider = "model_provider=\"openai\"";
-        let fresh = [
-            "exec",
+        let fixed: &[&str] = &[
             "--json",
             bypass,
             "--skip-git-repo-check",
             "-c",
             provider,
             "-c",
+            "agents.enabled=false",
+            "-c",
             "features.multi_agent=false",
             "-c",
             "features.multi_agent_v2=false",
-            "-",
         ];
-        assert_eq!(args(&spec), fresh);
+        assert_eq!(args(&spec), [&["exec"], fixed, &["-"]].concat());
         assert_eq!(stdin_text(&spec), format!("{PREAMBLE}\n\ndo it"));
 
         spec.model = Some("gpt-x".into());
         spec.effort = Some("high".into());
         spec.resume = Some("thread-9".into());
-        let resumed = args(&spec);
-        assert_eq!(resumed[..2], ["exec", "resume"]);
-        assert_eq!(
-            resumed[11..],
-            ["-m", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "thread-9", "-"]
-        );
+        let tail = ["-m", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "thread-9", "-"];
+        assert_eq!(args(&spec), [&["exec", "resume"], fixed, &tail].concat());
         assert_eq!(stdin_text(&spec), "do it");
     }
 
     #[test]
     fn bus_runs_check_the_inbox_after_tool_calls() {
         let mut spec = RunSpec::new(Engine::Codex, "do it");
-        assert!(!args(&spec).iter().any(|arg| arg.contains("hook")));
+        let without_hook = args(&spec);
+        assert!(!without_hook.iter().any(|arg| arg.contains("hook")));
         spec.lineage = Some(Lineage {
             bus: "http://localhost/#test".into(),
             id: "run".into(),
@@ -408,7 +408,7 @@ mod tests {
         });
         let fresh = args(&spec);
         let hook = fresh.windows(INBOX_HOOK.len()).position(|run| run == INBOX_HOOK);
-        assert_eq!(hook, Some(10), "the hook follows the fixed flags");
+        assert_eq!(hook, Some(without_hook.len() - 1), "the hook follows the fixed flags");
         assert_eq!(fresh.last().map(String::as_str), Some("-"));
         spec.resume = Some("thread-9".into());
         let resumed = args(&spec);

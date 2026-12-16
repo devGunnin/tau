@@ -220,7 +220,8 @@ claude -p --output-format stream-json --verbose --dangerously-skip-permissions
        --disallowedTools Task,Agent --settings=HOOKS --model=M --effort=X
        [--resume=S] [--append-system-prompt=TEXT]
 codex exec [resume] --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
-       -c model_provider="openai" -c features.multi_agent=false -c features.multi_agent_v2=false
+       -c model_provider="openai" -c agents.enabled=false
+       -c features.multi_agent=false -c features.multi_agent_v2=false
        -m M -c model_reasoning_effort="X" [SESSION] -
 agy --print= --input-format=stream-json --output-format=stream-json
     --dangerously-skip-permissions --model=M --effort=X [--conversation=S]
