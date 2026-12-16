@@ -16,7 +16,7 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
         ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
             .map(String::from)
             .to_vec();
-    args.extend(["--disallowedTools".into(), "Task,Agent".into()]);
+    args.extend(["--disallowedTools".into(), "Task,Agent,Workflow".into()]);
     if spec.lineage.is_some() {
         let hook = serde_json::json!({"type":"command","command":"tau inbox --hook"});
         let settings = serde_json::json!({"hooks":{"PostToolUse":[{"hooks":[hook]}]}});
@@ -193,7 +193,7 @@ mod tests {
         let mut spec = RunSpec::new(Engine::ClaudeCode, "secret prompt");
         let fresh = args(&spec);
         assert!(fresh.contains(&"--dangerously-skip-permissions".to_string()));
-        assert_eq!(fresh[5..7], ["--disallowedTools", "Task,Agent"]);
+        assert_eq!(fresh[5..7], ["--disallowedTools", "Task,Agent,Workflow"]);
         assert_eq!(fresh[7], format!("--append-system-prompt={PREAMBLE}"));
         assert!(!fresh.contains(&"secret prompt".to_string()));
 
@@ -201,6 +201,7 @@ mod tests {
         spec.effort = Some("high".into());
         spec.resume = Some("sess-1".into());
         let resumed = args(&spec);
+        assert_eq!(resumed[..7], fresh[..7]);
         assert_eq!(resumed[7..], ["--model=opus", "--effort=high", "--resume=sess-1"]);
     }
 

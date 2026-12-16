@@ -103,8 +103,9 @@ fn assert_messages(dir: &Path, child: &str) {
     assert!(text.contains("ok") && text.contains("reply: tree-child"), "{text}");
 }
 
-fn assert_claude_hook_settings(dir: &Path) {
+fn assert_claude_bus_args(dir: &Path) {
     let args = read(&dir.join("args.txt"));
+    assert!(args.contains("--disallowedTools\nTask,Agent,Workflow\n"), "{args}");
     let settings = args.lines().find_map(|arg| arg.strip_prefix("--settings="));
     let settings: Value = serde_json::from_str(settings.expect("no --settings=")).unwrap();
     let hooks = &settings["hooks"]["PostToolUse"];
@@ -118,7 +119,7 @@ fn absolute_launch_without_tau_on_path_supports_helpers_hooks_and_totals() {
     let child = read(&dir.join("child.id")).trim().to_string();
     assert_lineage(&dir, &child);
     assert_messages(&dir, &child);
-    assert_claude_hook_settings(&dir);
+    assert_claude_bus_args(&dir);
 
     let peers = json_lines(&dir.join("peers.txt"));
     let peer = peers.iter().find(|peer| peer["id"] == child.as_str()).expect("child not listed");

@@ -111,6 +111,9 @@ The optional JSONL journal stores prompts, results and messages. Restart with th
 file to restore unread messages, runs and pending work. Interrupted engines count as
 failed, so their dependents block. Use the new URL after a restart.
 
+The server launches the engines. Restart `tau serve` on the updated binary to pick up
+changes to engine arguments.
+
 HTTP clients send the URL fragment as `Authorization: Bearer TOKEN`. `GET /events`
 streams changes as JSON lines. `GET /peers` lists runs. JSON POSTs to `/run`, `/send`,
 `/inbox`, `/wait` and `/cancel` back the corresponding commands.
@@ -217,7 +220,7 @@ The CLIs are started like this, with the prompt on stdin:
 
 ```
 claude -p --output-format stream-json --verbose --dangerously-skip-permissions
-       --disallowedTools Task,Agent --settings=HOOKS --model=M --effort=X
+       --disallowedTools Task,Agent,Workflow --settings=HOOKS --model=M --effort=X
        [--resume=S] [--append-system-prompt=TEXT]
 codex exec [resume] --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
        -c model_provider="openai" -c agents.enabled=false
