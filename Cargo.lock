@@ -373,7 +373,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "tau"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "libc",
