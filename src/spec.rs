@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// The instruction added to a new session, before any bus help or caller text.
 pub const PREAMBLE: &str = "Work unattended and finish with a short report.";
 
-const BUS_HELP: &str = "Optional tau commands\n\
+const BUS_HELP: &str = "Optional tau commands (PATH=\"$TAU_PATH\")\n\
 models | run [--detach [--after ID,ID]] --engine E --model M --effort L 'task'\n\
 peers | wait ID | cancel ID | send ID|parent 'text' | inbox [--wait]";
 
