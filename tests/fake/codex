@@ -59,6 +59,17 @@ case $mode in
     tau send parent ping || exit 9
     tau inbox --wait 5 > got.txt || exit 9
     ;;
+  login-shell)
+    # $HOME/.bash_profile resets PATH, as Debian's /etc/profile does.
+    env | grep '^TAU_' > env.txt
+    code=0
+    bash -lc 'tau peers' > bare.out 2> bare.err || code=$?
+    echo "$code" > bare.code
+    code=0
+    bash -lc 'PATH="$TAU_PATH" tau run --detach --engine codex --model m --effort high ok' \
+      > child.id 2> restored.err || code=$?
+    echo "$code" > restored.code
+    ;;
   slow-child)
     sleep 0.5
     ;;

@@ -190,7 +190,9 @@ pub(crate) fn spawn<'a>(
         let path = env::var_os("PATH");
         let paths =
             std::iter::once(bin.to_path_buf()).chain(path.iter().flat_map(env::split_paths));
-        command.env("PATH", env::join_paths(paths).map_err(io::Error::other)?);
+        let path = env::join_paths(paths).map_err(io::Error::other)?;
+        // A login shell may reset PATH, so the same value is also kept in TAU_PATH.
+        command.env("PATH", &path).env("TAU_PATH", &path);
         command.env_remove("TAU_NAME").env_remove("TAU_PARENT").env_remove("TAU_MAX_DEPTH");
         command
             .env("TAU_BUS", &run.bus)

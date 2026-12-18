@@ -71,7 +71,8 @@ Flags also take `--flag=value`. After `--`, a prompt may start with dashes.
 
 ### Helpers and messages
 
-From either engine's shell, pick a helper and give it a task. Tau adds its binary directory to the engine's `PATH`.
+From either engine's shell, pick a helper and give it a task. Tau adds its binary directory to the engine's `PATH`
+and keeps that `PATH` in `TAU_PATH`, for a login shell that resets it: `PATH="$TAU_PATH" tau peers`.
 
 ```sh
 id=$(tau run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
@@ -96,7 +97,7 @@ The log is named `tau-<32 hex digits>.log` in the system temporary directory.
 ### Shared bus
 
 A root starts an in-process server for its tree. Engines inherit `TAU_BUS`,
-`TAU_RUN`, `TAU_DEPTH` (root 0) and, for helpers, `TAU_PARENT`. Set
+`TAU_RUN`, `TAU_PATH`, `TAU_DEPTH` (root 0) and, for helpers, `TAU_PARENT`. Set
 `TAU_NAME` to name the next run or `TAU_MAX_DEPTH` to opt into a depth limit.
 A name can be reused after its engine finishes. Unread messages carry over. `peers` and
 `wait` use the latest run with that name when the request starts. Reuse during a wait

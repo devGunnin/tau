@@ -4,6 +4,7 @@ mod common;
 
 use std::env;
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::thread;
@@ -140,6 +141,59 @@ fn absolute_launch_without_tau_on_path_supports_helpers_hooks_and_totals() {
     assert_eq!(done["children"], json!([child]));
     assert_eq!(done["total_tokens"], 30374);
     assert_eq!(done["total_cost_usd"], 0.0125);
+}
+
+/// `tau` is a wrapper beside the real binary and Codex's login shell resets `PATH`.
+#[test]
+fn a_login_shell_that_resets_path_reaches_the_tau_wrapper_through_tau_path() {
+    let dir = scratch("tree-login-shell");
+    let (bin, home) = (dir.join("bin"), dir.join("home"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_tau"), bin.join("tau.bin")).unwrap();
+    let log = dir.join("wrapper.log");
+    let wrapper = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        bin.join("tau.bin").display()
+    );
+    fs::write(bin.join("tau"), wrapper).unwrap();
+    fs::set_permissions(bin.join("tau"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(home.join(".bash_profile"), "PATH=/nonexistent\n").unwrap();
+
+    let path = format!("{}:/usr/bin:/bin", fake_dir().display());
+    let status = common::isolated_cli(bin.join("tau").to_str().unwrap())
+        .args(["run", "--engine", "codex", "--model", "m", "--effort", "high"])
+        .args(["--time-limit", "10", "login-shell"])
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("CODEX_HOME", dir.join("codex-home"))
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(File::create(dir.join("root.jsonl")).unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    let done = json_lines(&dir.join("root.jsonl")).pop().expect("the root printed nothing");
+    assert_eq!((&done["type"], &done["status"]), (&json!("done"), &json!("ok")), "{done}");
+
+    // The launch PATH, Tau's directory first, survives in TAU_PATH and the prompt points at it.
+    let launched = format!("{}:{path}", bin.display());
+    assert_eq!(env_value(&dir.join("env.txt"), "TAU_PATH"), Some(launched));
+    assert!(read(&dir.join("prompt.txt")).contains(r#"tau commands (PATH="$TAU_PATH")"#));
+
+    // The login shell lost `tau`; with TAU_PATH the same command starts a helper.
+    assert_eq!(read(&dir.join("bare.code")).trim(), "127", "{}", read(&dir.join("bare.err")));
+    assert_eq!(read(&dir.join("restored.code")).trim(), "0", "{}", read(&dir.join("restored.err")));
+    let child = read(&dir.join("child.id")).trim().to_string();
+    assert_eq!(done["children"], json!([child]));
+
+    // Both the root and the helper request went through the wrapper, not around it.
+    let calls = read(&log);
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].ends_with("login-shell"), "{calls:?}");
+    assert_eq!(calls[1], "run --detach --engine codex --model m --effort high ok");
 }
 
 #[test]
