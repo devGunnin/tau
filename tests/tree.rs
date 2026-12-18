@@ -151,12 +151,10 @@ fn a_login_shell_that_resets_path_reaches_the_tau_wrapper_through_tau_path() {
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&home).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_tau"), bin.join("tau.bin")).unwrap();
-    let log = dir.join("wrapper.log");
-    let wrapper = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
-        log.display(),
-        bin.join("tau.bin").display()
-    );
+    let wrapper = r#"#!/bin/sh
+echo "$*" >> "$0.log"
+exec "$0.bin" "$@"
+"#;
     fs::write(bin.join("tau"), wrapper).unwrap();
     fs::set_permissions(bin.join("tau"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(home.join(".bash_profile"), "PATH=/nonexistent\n").unwrap();
@@ -182,18 +180,20 @@ fn a_login_shell_that_resets_path_reaches_the_tau_wrapper_through_tau_path() {
     assert_eq!(env_value(&dir.join("env.txt"), "TAU_PATH"), Some(launched));
     assert!(read(&dir.join("prompt.txt")).contains(r#"tau commands (PATH="$TAU_PATH")"#));
 
-    // The login shell lost `tau`; with TAU_PATH the same command starts a helper.
+    // The login shell lost `tau`; with TAU_PATH the helper runs and returns its report.
     assert_eq!(read(&dir.join("bare.code")).trim(), "127", "{}", read(&dir.join("bare.err")));
     assert_eq!(read(&dir.join("restored.code")).trim(), "0", "{}", read(&dir.join("restored.err")));
-    let child = read(&dir.join("child.id")).trim().to_string();
-    assert_eq!(done["children"], json!([child]));
+    let child = json_lines(&dir.join("child.jsonl")).pop().expect("the helper printed nothing");
+    assert_eq!(child["status"], "ok", "{child}");
+    assert_eq!(child["final_text"], "reply: ok");
+    assert_eq!(done["children"], json!([child["id"]]));
 
     // Both the root and the helper request went through the wrapper, not around it.
-    let calls = read(&log);
+    let calls = read(&bin.join("tau.log"));
     let calls: Vec<&str> = calls.lines().collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls[0].ends_with("login-shell"), "{calls:?}");
-    assert_eq!(calls[1], "run --detach --engine codex --model m --effort high ok");
+    assert_eq!(calls[1], "run --engine codex --model m --effort high --cwd child ok");
 }
 
 #[test]

@@ -65,9 +65,10 @@ case $mode in
     code=0
     bash -lc 'tau peers' > bare.out 2> bare.err || code=$?
     echo "$code" > bare.code
+    mkdir child || exit 9
     code=0
-    bash -lc 'PATH="$TAU_PATH" tau run --detach --engine codex --model m --effort high ok' \
-      > child.id 2> restored.err || code=$?
+    bash -lc 'PATH="$TAU_PATH" tau run --engine codex --model m --effort high --cwd child ok' \
+      > child.jsonl 2> restored.err || code=$?
     echo "$code" > restored.code
     ;;
   slow-child)

@@ -71,8 +71,9 @@ Flags also take `--flag=value`. After `--`, a prompt may start with dashes.
 
 ### Helpers and messages
 
-From either engine's shell, pick a helper and give it a task. Tau adds its binary directory to the engine's `PATH`
-and keeps that `PATH` in `TAU_PATH`, for a login shell that resets it: `PATH="$TAU_PATH" tau peers`.
+From an engine's shell, pick a helper and give it a task. Tau puts its binary directory
+first on `PATH` and saves that value in `TAU_PATH`. If a login shell resets `PATH`,
+prefix the command with `PATH="$TAU_PATH"`, as in `PATH="$TAU_PATH" tau peers`.
 
 ```sh
 id=$(tau run --detach --engine codex --model gpt-6.2-sol --effort high "Check the parser")
