@@ -2,6 +2,8 @@ use super::{Server, common, scratch, values, wait_until};
 use serde_json::Value;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 #[test]
@@ -340,18 +342,17 @@ fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
                 "kill-job" => (2, vec![sibling]),
                 _ => (3, vec![job, sibling]),
             };
+            // An answer that could not be written did not ask.
+            let asked = if mode == "write-full" { NOT_ASKED } else { ASKED };
             let start = format!(
-                "after the CLI exited, the run's cleanup stopped {count} processes still running \
-                 outside the CLI's session: "
+                "{asked}, and after the CLI exited, the run's cleanup stopped {count} processes \
+                 still running outside the CLI's session: "
             );
             assert!(warning.starts_with(&start), "{id}: {warning}");
             listed(warning, &stopped);
             if mode == "kill-job" {
                 assert!(!warning.contains(&format!("{job} ")), "{id}: {warning}");
             }
-            // An answer that could not be written did not ask.
-            let asked = if mode == "write-full" { NOT_ASKED } else { ASKED };
-            assert!(warning.ends_with(&format!(". {asked}")), "{id}: {warning}");
             assert_gone(&[job, helper, sibling]);
         }
     }
@@ -387,9 +388,119 @@ fn stop_hook_never_asks_a_cancelled_run_to_wait() {
     assert_eq!(asked, "", "a cancelled run was asked to wait");
     let warning = result[0]["warning"].as_str().unwrap_or_default();
     let expected = format!(
-        "after the run was stopped, the run's cleanup stopped 1 process still running outside \
-         the CLI's session: {job} sleep 30. {NOT_ASKED}"
+        "{NOT_ASKED}, and after the run was stopped, the run's cleanup stopped 1 process still \
+         running outside the CLI's session: {job} sleep 30"
     );
     assert_eq!(warning, expected, "{result:?}");
     assert_gone(&[job]);
+}
+
+/// Wait for the probe's jobs to have exec'd.
+fn probe_jobs(dir: &Path, count: usize, argv: impl Fn(&[u8]) -> bool) -> Vec<u32> {
+    let mut pids = Vec::new();
+    wait_until(|| {
+        pids = fs::read_to_string(dir.join("jobs.pid"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse().ok())
+            .collect();
+        pids.len() == count
+            && pids
+                .iter()
+                .all(|pid| fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| argv(&raw)))
+    });
+    pids
+}
+
+#[test]
+fn stop_hook_and_cleanup_list_jobs_with_non_utf8_comm() {
+    let dir = scratch("bus-stop-hook-non-utf8");
+    fs::create_dir(dir.join("jobs")).unwrap();
+    // Even a valid UTF-8 filename can produce invalid comm bytes at the 15-byte limit.
+    for name in [b"job\xff".as_slice(), "abcdefghijklmn😀".as_bytes()] {
+        symlink("/bin/sleep", dir.join("jobs").join(std::ffi::OsStr::from_bytes(name))).unwrap();
+    }
+    fs::write(
+        dir.join("start-jobs"),
+        r#"for job in ./jobs/*; do
+    setsid "$job" 30 </dev/null >/dev/null 2>&1 &
+    echo $!
+done"#,
+    )
+    .unwrap();
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &["--time-limit", "10"], "probe-stop");
+    let pids = probe_jobs(&dir, 2, |raw| raw.starts_with(b"./jobs/"));
+    let entries: Vec<_> = pids
+        .iter()
+        .map(|pid| {
+            let stat = fs::read(format!("/proc/{pid}/stat")).unwrap();
+            assert!(std::str::from_utf8(&stat).is_err(), "comm must contain invalid UTF-8");
+            let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+            let program = raw.split(|&byte| byte == 0).next().unwrap();
+            format!("{pid} {} 30", String::from_utf8_lossy(program))
+        })
+        .collect();
+    fs::write(dir.join("continue-stop"), "").unwrap();
+    let result = values(&bus.call(&dir, &["wait", "worker"]));
+    assert_eq!(result[0]["status"], "ok", "{result:?}");
+    let hook: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("first-stop.json")).unwrap()).unwrap();
+    assert_eq!(hook["decision"], "block", "{hook}");
+    let reason = hook["reason"].as_str().unwrap();
+    let warning = result[0]["warning"].as_str().unwrap();
+    assert!(warning.starts_with(ASKED), "{warning}");
+    assert!(
+        warning.contains("stopped 2 processes still running outside the CLI's session"),
+        "{warning}"
+    );
+    for entry in entries {
+        assert!(reason.contains(&entry), "{reason}");
+        assert!(warning.contains(&entry), "{warning}");
+    }
+    assert_eq!(fs::read_to_string(dir.join("second-stop.json")).unwrap(), "");
+    assert_gone(&pids);
+}
+
+#[test]
+fn long_unicode_job_lists_keep_the_cleanup_facts_and_omitted_count() {
+    let command = "😀".repeat(120);
+    for (mode, asked) in [("probe-stop", ASKED), ("probe-stop-full", NOT_ASKED)] {
+        let dir = scratch(&format!("bus-stop-hook-long-{mode}"));
+        fs::write(
+            dir.join("start-jobs"),
+            format!(
+                r#"for i in 1 2 3 4 5 6 7 8 9 10; do
+    setsid bash -c 'exec -a "$1" /bin/sleep 30' bash '{command}' </dev/null >/dev/null 2>&1 &
+    echo $!
+done"#
+            ),
+        )
+        .unwrap();
+        let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+        bus.run(&dir, "worker", &["--time-limit", "10"], mode);
+        let pids = probe_jobs(&dir, 10, |raw| raw.starts_with(command.as_bytes()));
+        fs::write(dir.join("continue-stop"), "").unwrap();
+        let result = values(&bus.call(&dir, &["wait", "worker"]));
+        assert_eq!(result[0]["status"], "ok", "{result:?}");
+        let warning = result[0]["warning"].as_str().unwrap();
+        let prefix = format!(
+            "{asked}, and after the CLI exited, the run's cleanup stopped 10 processes still \
+             running outside the CLI's session: "
+        );
+        let list = warning.strip_prefix(&prefix).unwrap_or_else(|| panic!("{warning}"));
+        assert!(warning.len() <= 4095, "{warning}");
+        let (entries, tail) = list.rsplit_once("; and ").expect("the list has an omission count");
+        let mut expected = pids.clone();
+        expected.sort_unstable();
+        let mut shown = 0;
+        for (entry, pid) in entries.split("; ").zip(expected) {
+            assert_eq!(entry, format!("{pid} {command}..."));
+            shown += 1;
+        }
+        assert!((1..10).contains(&shown), "{warning}");
+        assert_eq!(tail, format!("{} more", 10 - shown));
+        assert_eq!(fs::read_to_string(dir.join("second-stop.json")).unwrap(), "");
+        assert_gone(&pids);
+    }
 }

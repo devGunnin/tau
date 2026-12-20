@@ -226,6 +226,17 @@ tree-child')
     [ "$mode" = kill-job ] && kill "$(cat job.pid)"
     complete
     ;;
+  probe-stop | probe-stop-full)
+    sh start-jobs > jobs.pid || exit 9
+    # The test checks that every job has exec'd before letting the hook run.
+    while [ ! -f continue-stop ]; do sleep 0.01; done
+    if [ "$mode" = probe-stop-full ]; then
+      stop_hooks "" full
+    else
+      stop_hooks
+    fi
+    complete
+    ;;
   detach-fail)
     detach
     init

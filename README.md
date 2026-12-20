@@ -220,9 +220,10 @@ such as `gpg-agent`, `ssh-agent` and SSH control masters, and git's automatic ma
 are left out. The hook never asks a cancelled, timed-out or grace-stopped run to wait,
 and keeps its state in a private directory for the run. When the CLI has exited,
 cleanup stops every process still running outside the CLI's session and `done.warning`
-names them, for example `after the CLI exited, the run's cleanup stopped 1 process still
-running outside the CLI's session: 4242 sleep 30. Tau had asked the agent once whether
-to wait for processes still running`. It says `after the run was stopped` for a cancel,
+names them, for example `Tau had asked the agent once whether to wait for processes
+still running, and after the CLI exited, the run's cleanup stopped 1 process still running
+outside the CLI's session: 4242 sleep 30`. Long lists end with a count of omitted
+processes. It says `after the run was stopped` for a cancel,
 time limit or forced stop, `tried to stop` if cleanup failed, and `Tau had not asked the
 agent whether to wait` unless the hook's question reached the CLI. agy has no hooks, so
 its runs only get the warning. Codex kills a command's process group when the command

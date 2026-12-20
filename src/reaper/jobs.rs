@@ -68,16 +68,28 @@ fn daemon(stat: &Stat, command: &str) -> bool {
 }
 
 /// A short list for a message, such as `12 ./bench --full; 40 sleep 600`.
-pub fn describe(processes: &[Process]) -> String {
-    let mut listed: Vec<String> = processes
-        .iter()
-        .take(LISTED)
-        .map(|process| format!("{} {}", process.pid, process.command))
-        .collect();
-    if processes.len() > LISTED {
-        listed.push(format!("and {} more", processes.len() - LISTED));
+/// Omit whole entries to fit the byte budget, reserving space for the count of omissions.
+pub fn describe(processes: &[Process], max_bytes: usize) -> String {
+    let mut listed = String::new();
+    let mut count = 0;
+    for process in processes.iter().take(LISTED) {
+        let separator = if count == 0 { "" } else { "; " };
+        let entry = format!("{separator}{} {}", process.pid, process.command);
+        let remaining = processes.len() - count - 1;
+        let tail_bytes = if remaining == 0 { 0 } else { format!("; and {remaining} more").len() };
+        if listed.len() + entry.len() + tail_bytes > max_bytes {
+            break;
+        }
+        listed.push_str(&entry);
+        count += 1;
     }
-    listed.join("; ")
+    if count < processes.len() {
+        if count > 0 {
+            listed.push_str("; ");
+        }
+        listed.push_str(&format!("and {} more", processes.len() - count));
+    }
+    listed
 }
 
 /// Creates a file in the run's private directory. Never follows a link or opens what is
@@ -116,12 +128,15 @@ fn processes() -> HashMap<i32, Stat> {
 }
 
 fn stat(pid: i32) -> Option<Stat> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name is in parentheses and may itself contain them.
-    let (open, close) = (text.find('(')?, text.rfind(')')?);
-    let fields: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
+    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The name can contain parentheses and non-UTF-8 bytes, including a character cut
+    // short by the kernel's 15-byte comm limit. Only the fields after it must be ASCII.
+    let open = raw.iter().position(|&byte| byte == b'(')?;
+    let close = raw.iter().rposition(|&byte| byte == b')')?;
+    let fields: Vec<&str> =
+        std::str::from_utf8(raw.get(close + 1..)?).ok()?.split_ascii_whitespace().collect();
     Some(Stat {
-        name: text.get(open + 1..close)?.to_owned(),
+        name: String::from_utf8_lossy(raw.get(open + 1..close)?).into_owned(),
         live: !matches!(*fields.first()?, "Z" | "X" | "x"),
         ppid: fields.get(1)?.parse().ok()?,
         session: fields.get(3)?.parse().ok()?,

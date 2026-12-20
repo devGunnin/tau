@@ -82,7 +82,7 @@ fn reason(running: &[Process]) -> String {
          your command time limit, then check the output. Otherwise end your turn: Tau asks only \
          once per run.",
         verb = if one { "is" } else { "are" },
-        list = jobs::describe(running),
+        list = jobs::describe(running, usize::MAX),
         all = if one { "it" } else { "all of them" },
         they = if one { "it" } else { "they" },
         finish = if one { "finishes" } else { "finish" },

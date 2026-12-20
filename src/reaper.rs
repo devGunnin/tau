@@ -17,6 +17,10 @@ mod jobs;
 pub use drain::check_available;
 pub use hook::run as stop_hook;
 
+// Leave space in the 4095-byte supervisor warning for the facts before the list
+// and any cleanup error after it.
+const REPORT_LIST_BYTES: usize = 3500;
+
 pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
     let fd = positive_id(args.next()).filter(|&fd| fd > 2).ok_or(io::ErrorKind::InvalidInput)?;
     let mut report = error_pipe(fd)?;
@@ -124,9 +128,9 @@ fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> 
         "Tau had not asked the agent whether to wait"
     };
     format!(
-        "{after}, the run's cleanup {cleanup} {what} still running outside the CLI's session: \
-         {}. {asked}",
-        jobs::describe(left)
+        "{asked}, and {after}, the run's cleanup {cleanup} {what} still running outside the CLI's \
+         session: {}",
+        jobs::describe(left, REPORT_LIST_BYTES)
     )
 }
 
