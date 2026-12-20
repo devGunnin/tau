@@ -21,12 +21,12 @@ Breaking changes to either need their agreement first.
 
 ## Install
 
-On Linux x86_64 (glibc) or macOS arm64, this installer is pinned to Aeon v0.1.3 and
-Tau v0.1.2. The script checks both SHA-256 sums before replacing either binary in
+On Linux x86_64 (glibc) or macOS arm64, this installer is pinned to Aeon v0.1.5 and
+Tau v0.1.3. The script checks both SHA-256 sums before replacing either binary in
 `~/.local/bin`. It needs `curl` and either `sha256sum` or `shasum`.
 
 ```sh
-script=$(curl -fsSL https://raw.githubusercontent.com/devGunnin/aeon/main/install.sh) &&
+script=$(curl -fsSL https://raw.githubusercontent.com/devGunnin/aeon/v0.1.5/install.sh) &&
   sh -c "$script" &&
   export PATH="$HOME/.local/bin:$PATH"
 ```
