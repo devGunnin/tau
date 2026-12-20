@@ -122,14 +122,9 @@ fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> 
     };
     let after = if stopped { "after the run was stopped" } else { "after the CLI exited" };
     let cleanup = if cleaned { "stopped" } else { "tried to stop" };
-    let asked = if asked {
-        "Tau had asked the agent once whether to wait for processes still running"
-    } else {
-        "Tau had not asked the agent whether to wait"
-    };
+    let asked = if asked { "agent was asked" } else { "agent was not asked" };
     format!(
-        "{asked}, and {after}, the run's cleanup {cleanup} {what} still running outside the CLI's \
-         session: {}",
+        "{after}, cleanup {cleanup} {what} still running outside the CLI's session ({asked}): {}",
         jobs::describe(left, REPORT_LIST_BYTES)
     )
 }

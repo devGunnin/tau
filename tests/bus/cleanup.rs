@@ -286,8 +286,8 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
     }
 }
 
-const ASKED: &str = "Tau had asked the agent once whether to wait for processes still running";
-const NOT_ASKED: &str = "Tau had not asked the agent whether to wait";
+const ASKED: &str = "agent was asked";
+const NOT_ASKED: &str = "agent was not asked";
 
 #[test]
 fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
@@ -345,8 +345,8 @@ fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
             // An answer that could not be written did not ask.
             let asked = if mode == "write-full" { NOT_ASKED } else { ASKED };
             let start = format!(
-                "{asked}, and after the CLI exited, the run's cleanup stopped {count} processes \
-                 still running outside the CLI's session: "
+                "after the CLI exited, cleanup stopped {count} processes still running outside \
+                 the CLI's session ({asked}): "
             );
             assert!(warning.starts_with(&start), "{id}: {warning}");
             listed(warning, &stopped);
@@ -388,8 +388,8 @@ fn stop_hook_never_asks_a_cancelled_run_to_wait() {
     assert_eq!(asked, "", "a cancelled run was asked to wait");
     let warning = result[0]["warning"].as_str().unwrap_or_default();
     let expected = format!(
-        "{NOT_ASKED}, and after the run was stopped, the run's cleanup stopped 1 process still \
-         running outside the CLI's session: {job} sleep 30"
+        "after the run was stopped, cleanup stopped 1 process still running outside the CLI's \
+         session ({NOT_ASKED}): {job} sleep 30"
     );
     assert_eq!(warning, expected, "{result:?}");
     assert_gone(&[job]);
@@ -449,7 +449,7 @@ done"#,
     assert_eq!(hook["decision"], "block", "{hook}");
     let reason = hook["reason"].as_str().unwrap();
     let warning = result[0]["warning"].as_str().unwrap();
-    assert!(warning.starts_with(ASKED), "{warning}");
+    assert!(warning.contains(&format!("({ASKED}):")), "{warning}");
     assert!(
         warning.contains("stopped 2 processes still running outside the CLI's session"),
         "{warning}"
@@ -485,8 +485,8 @@ done"#
         assert_eq!(result[0]["status"], "ok", "{result:?}");
         let warning = result[0]["warning"].as_str().unwrap();
         let prefix = format!(
-            "{asked}, and after the CLI exited, the run's cleanup stopped 10 processes still \
-             running outside the CLI's session: "
+            "after the CLI exited, cleanup stopped 10 processes still running outside the CLI's \
+             session ({asked}): "
         );
         let list = warning.strip_prefix(&prefix).unwrap_or_else(|| panic!("{warning}"));
         assert!(warning.len() <= 4095, "{warning}");
