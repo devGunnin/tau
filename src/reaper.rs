@@ -11,7 +11,10 @@ use std::process::{Command, ExitCode, ExitStatus};
 use libc::{SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, SIGUSR1};
 
 mod drain;
+mod hook;
+mod jobs;
 pub use drain::check_available;
+pub use hook::run as stop_hook;
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
     let fd = positive_id(args.next()).filter(|&fd| fd > 2).ok_or(io::ErrorKind::InvalidInput)?;
@@ -22,11 +25,11 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
         supervise(launcher, &program, args)
     })();
     match result {
-        Ok((status, cleanup)) => {
-            // A leading NUL confirms the CLI's status. Any cleanup failure follows it as a warning.
+        Ok((status, warning)) => {
+            // A leading NUL confirms the CLI's status. A warning about cleanup follows it.
             let mut message = vec![0];
-            if let Some(err) = cleanup {
-                message.extend_from_slice(truncated(&err.to_string(), 4095).as_bytes());
+            if let Some(warning) = warning {
+                message.extend_from_slice(truncated(&warning, 4095).as_bytes());
             }
             report.write_all(&message)?;
             let code = status.code().unwrap_or_else(|| 128 + status.signal().expect("exit signal"));
@@ -65,7 +68,7 @@ fn supervise(
     launcher: i32,
     program: &OsStr,
     args: impl Iterator<Item = OsString>,
-) -> io::Result<(ExitStatus, Option<io::Error>)> {
+) -> io::Result<(ExitStatus, Option<String>)> {
     let signals = supervisor_signals()?;
     // The launcher's death may have preceded handler installation.
     if unsafe { libc::getppid() } != launcher {
@@ -76,15 +79,64 @@ fn supervise(
         return Err(io::Error::last_os_error());
     }
     check_available()?;
-    let (leader, exec_error) = fork_cli(cli(program, signals).args(args))?;
-    let status = monitor(launcher, leader, &signals);
+    let marker = Marker::new();
+    let (leader, exec_error) =
+        fork_cli(cli(program, signals).args(args).env(hook::MARKER, &marker.0))?;
+    let status = monitor(launcher, leader, &signals, &marker.0);
+    // Running when the agent ended its turn anyway. The CLI may have stopped them since.
+    let mut left = jobs::load(&marker.0);
+    let asked = !left.is_empty();
+    // The CLI led its own session. What its tool calls started is in others.
+    for job in jobs::left_running(std::process::id() as i32, leader, jobs::Ignore::default()) {
+        if !left.iter().any(|seen| (seen.pid, seen.start) == (job.pid, job.start)) {
+            left.push(job);
+        }
+    }
+    let left = (!left.is_empty()).then(|| stopped(&left, asked));
     // A descendant that outlives cleanup must not change the outcome of the CLI's own work.
-    let cleanup = drain::descendants().err();
+    let cleanup = drain::descendants().err().map(|err| format!("CLI supervisor: {err}"));
+    drop(marker);
     let status = status?;
     if status.code() == Some(125) {
         check_exec(exec_error)?;
     }
-    Ok((status, cleanup))
+    let warning = [left, cleanup].into_iter().flatten().collect::<Vec<_>>();
+    Ok((status, (!warning.is_empty()).then(|| warning.join(". "))))
+}
+
+fn stopped(jobs: &[jobs::Job], asked: bool) -> String {
+    let (what, verb, them) = match jobs.len() {
+        1 => ("a process".to_string(), "was", "it"),
+        n => (format!("{n} processes"), "were", "them"),
+    };
+    let asked = if asked { " after Tau asked the agent once to wait" } else { "" };
+    format!(
+        "the agent's turn ended{asked} while {what} that its commands started {verb} still \
+         running, and the run's cleanup stopped {them}: {}",
+        jobs::describe(jobs)
+    )
+}
+
+/// Where the stop hook records that it asked, removed when the run is over.
+struct Marker(std::path::PathBuf);
+
+impl Marker {
+    fn new() -> Marker {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let marker = Marker(dir.join(format!("tau-stop-{}", std::process::id())));
+        // A file from an earlier supervisor with the same PID would silence the hook.
+        let _ = std::fs::remove_file(&marker.0);
+        marker
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Return as soon as the child exists so a slow exec cannot prevent handling a stop.
@@ -168,7 +220,12 @@ fn supervisor_signals() -> io::Result<libc::sigset_t> {
     }
 }
 
-fn monitor(launcher: i32, leader: i32, signals: &libc::sigset_t) -> io::Result<ExitStatus> {
+fn monitor(
+    launcher: i32,
+    leader: i32,
+    signals: &libc::sigset_t,
+    marker: &std::path::Path,
+) -> io::Result<ExitStatus> {
     assert!(leader > 1);
     assert_ne!(launcher, leader);
     let mut block = true;
@@ -183,6 +240,8 @@ fn monitor(launcher: i32, leader: i32, signals: &libc::sigset_t) -> io::Result<E
                 return Ok(ExitStatus::from_raw(SIGKILL));
             }
             if signal == SIGTERM {
+                // A stopped run must end, so the stop hook may no longer ask to wait.
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(marker);
                 send(-leader, SIGTERM)?;
             }
         }

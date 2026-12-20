@@ -209,6 +209,18 @@ those in new sessions. Bus helpers have separate supervisors and keep their usua
 lifetimes. The server needs a local PID namespace view of `/proc` with
 `/proc/thread-self/children`.
 
+Under that supervisor the CLI also gets a stop hook. When the agent ends its turn while
+processes that its commands started are still running, the hook asks the agent once to
+wait for them or to end its turn again if they do not matter. It counts only processes
+outside the CLI's own session, which is where Claude Code and Codex run commands, so
+MCP servers and other CLI helpers never count. Session daemons such as `gpg-agent`,
+`ssh-agent` and SSH control masters, and git's automatic maintenance, are ignored too.
+The hook never asks a cancelled, timed-out or grace-stopped run to wait. If such
+processes are still running when the CLI exits, cleanup stops them and `done.warning`
+names them, and says whether the agent had been asked to wait. agy has no hooks, so
+its runs get only the warning. Codex kills a command's process group when the command
+returns, so there only jobs started in a new session reach the hook.
+
 If Linux denies a signal or a child cannot be reaped within five seconds, the run
 reports the cleanup error in `done.error`, including on cancellation and timeout.
 Such a child can survive. If the supervisor itself fails to answer a forced stop
@@ -250,6 +262,7 @@ Codex and agy. A resumed session skips the preamble.
 The CLIs' own configuration (CLAUDE.md, AGENTS.md, hooks, MCP servers, plugins) applies
 as it would in a terminal. Tau does not touch it. On a bus, Tau adds its inbox hook, and
 Codex then skips its hook trust review, so enabled Codex hooks run as Claude Code's do.
+With `--cleanup tree` Tau adds its stop hook the same way.
 
 ## Library
 

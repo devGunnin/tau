@@ -19,8 +19,17 @@ const INBOX_HOOK: [&str; 3] = [
     r#"hooks.PostToolUse=[{hooks=[{type="command",command="tau inbox --hook"}]}]"#,
 ];
 
+const STOP_HOOK: [&str; 2] =
+    ["-c", r#"hooks.Stop=[{hooks=[{type="command",command="tau __stop-hook"}]}]"#];
+
 /// Arguments for a headless run; `-` makes Codex read the prompt from stdin.
+#[cfg(test)]
 pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
+    args_with(spec, false)
+}
+
+/// As `args`, with the stop hook of a supervised run when `stop_hook` is set.
+pub(crate) fn args_with(spec: &RunSpec, stop_hook: bool) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
     if spec.resume.is_some() {
         args.push("resume".into());
@@ -45,6 +54,12 @@ pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
         // As for Claude Code, bus messages arrive after each tool call. Codex skips hooks
         // given on the command line unless its trust review is bypassed.
         args.extend(INBOX_HOOK.map(String::from));
+    }
+    if stop_hook {
+        if spec.lineage.is_none() {
+            args.push(INBOX_HOOK[0].into());
+        }
+        args.extend(STOP_HOOK.map(String::from));
     }
     if let Some(model) = &spec.model {
         args.extend(["-m".into(), model.clone()]);

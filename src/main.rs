@@ -52,6 +52,10 @@ fn main() -> ExitCode {
             ExitCode::from(125)
         });
     }
+    #[cfg(target_os = "linux")]
+    if command.as_deref() == Some(std::ffi::OsStr::new("__stop-hook")) {
+        return reaper::stop_hook();
+    }
     let args = command.into_iter().chain(args).map(|arg| arg.into_string()).collect();
     let Ok(args): Result<Vec<_>, _> = args else {
         return usage_error("arguments must be valid UTF-8");

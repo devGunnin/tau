@@ -27,6 +27,17 @@ printf '%s' "$stdin" > prompt.txt
 prompt=$(printf '%s\n' "$stdin" | tail -n 1)
 mode=${prompt%% *}
 
+# Like a turn that ends with a shell job in its own session and an MCP server in the
+# CLI's session. The stop hook runs twice in new sessions, as Claude Code starts hooks.
+stop_twice() {
+  sleep 30 &
+  echo $! > helper.pid
+  if [ "$1" = job ]; then
+    sh -c 'setsid sleep 30 < /dev/null > /dev/null 2>&1 & echo $! > job.pid'
+  fi
+  setsid tau __stop-hook < args.txt > first-stop.json || exit 9
+  setsid tau __stop-hook < args.txt > second-stop.json || exit 9
+}
 # Leaves one child in the CLI's group and a TERM-proof daemon in a new session.
 detach() {
   echo "$PPID" > supervisor.pid
@@ -76,6 +87,11 @@ case $mode in
     ;;
   detach-*)
     detach
+    ;;
+  leave-job | kill-job | quiet-stop)
+    [ "$mode" = quiet-stop ] && stop_twice || stop_twice job
+    # Like Claude Code, which stops its own background tasks as it exits.
+    [ "$mode" = kill-job ] && kill "$(cat job.pid)"
     ;;
   followup)
     # Long enough that a root which does not wait is gone before the marker appears.

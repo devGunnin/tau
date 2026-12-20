@@ -1,4 +1,5 @@
 use super::{Server, common, scratch, values, wait_until};
+use serde_json::Value;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
@@ -281,4 +282,75 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
             assert!(!common::is_alive(pid), "{bystander} left {pid} running");
         }
     }
+}
+
+#[test]
+fn stop_hook_asks_once_about_a_job_left_running_and_done_reports_it() {
+    let dir = scratch("bus-stop-hook");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    for engine in ["claude-code", "codex"] {
+        for mode in ["leave-job", "kill-job"] {
+            let id = format!("{engine}-{mode}");
+            bus.run_on(&dir, &id, engine, mode);
+            let result = values(&bus.call(&dir, &["wait", &id]));
+            assert_eq!(result[0]["status"], "ok", "{result:?}");
+            let work = dir.join(&id);
+            let args = fs::read_to_string(work.join("args.txt")).unwrap();
+            assert!(args.contains("tau __stop-hook"), "{id} has no stop hook: {args}");
+            let [job, helper] =
+                ["job.pid", "helper.pid"].map(|name| common::recorded_pid(&work, name));
+
+            let first = fs::read_to_string(work.join("first-stop.json")).unwrap();
+            let first: Value = serde_json::from_str(&first).expect("the first stop is blocked");
+            assert_eq!(first["decision"], "block", "{first}");
+            let reason = first["reason"].as_str().unwrap();
+            assert!(reason.contains(&format!("{job} sleep 30")), "{reason}");
+            assert!(
+                !reason.contains(&helper.to_string()),
+                "an MCP-like helper was listed: {reason}"
+            );
+            assert_eq!(
+                fs::read_to_string(work.join("second-stop.json")).unwrap(),
+                "",
+                "asked twice"
+            );
+
+            let warning = result[0]["warning"].as_str().expect("no warning about the stopped job");
+            assert!(warning.contains(&format!("{job} sleep 30")), "{warning}");
+            assert!(warning.contains("after Tau asked the agent once to wait"), "{warning}");
+            assert!(!warning.contains(&helper.to_string()), "{warning}");
+            assert_gone(&[job, helper]);
+        }
+    }
+}
+
+#[test]
+fn stop_hook_and_done_stay_silent_about_the_clis_own_helpers() {
+    let dir = scratch("bus-stop-hook-quiet");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    for engine in ["claude-code", "codex"] {
+        bus.run_on(&dir, engine, engine, "quiet-stop");
+        let result = values(&bus.call(&dir, &["wait", engine]));
+        assert_eq!(result[0]["status"], "ok", "{result:?}");
+        assert!(result[0]["warning"].is_null(), "{result:?}");
+        let work = dir.join(engine);
+        for stop in ["first-stop.json", "second-stop.json"] {
+            assert_eq!(fs::read_to_string(work.join(stop)).unwrap(), "", "{engine} {stop}");
+        }
+        assert_gone(&[common::recorded_pid(&work, "helper.pid")]);
+    }
+}
+
+#[test]
+fn stop_hook_never_asks_a_cancelled_run_to_wait() {
+    let dir = scratch("bus-stop-hook-cancel");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &[], "stop-on-term");
+    let job = common::recorded_pid(&dir, "job.pid");
+    bus.call(&dir, &["cancel", "worker"]);
+    let result = values(&bus.call(&dir, &["wait", "worker", "--timeout", "5"]));
+    assert_eq!(result[0]["status"], "cancelled", "{result:?}");
+    let asked = fs::read_to_string(dir.join("term-stop.json")).expect("the hook ran on TERM");
+    assert_eq!(asked, "", "a cancelled run was asked to wait");
+    assert_gone(&[job]);
 }

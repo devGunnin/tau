@@ -260,16 +260,18 @@ fn start_cli<'a>(
     program: &'a Program,
     control: &Sender<Msg>,
 ) -> io::Result<Cli<'a>> {
+    // Only a supervisor stops what the CLI leaves behind, so only then does the hook ask.
+    let stop_hook = program.supervisor.is_some();
     let (args, stdin_text, parser, warning): (_, _, Box<dyn Parser>, _) = match spec.engine {
         Engine::ClaudeCode => (
-            claude::args(spec),
+            claude::args_with(spec, stop_hook),
             std::mem::take(&mut spec.prompt),
             Box::new(Claude::default()),
             None,
         ),
         Engine::Codex => {
             let (parser, warning) = codex::parser(spec);
-            (codex::args(spec), codex::stdin_text(spec), Box::new(parser), warning)
+            (codex::args_with(spec, stop_hook), codex::stdin_text(spec), Box::new(parser), warning)
         }
         Engine::Agy => (agy::args(spec), agy::stdin_text(spec), Box::new(Agy::default()), None),
     };

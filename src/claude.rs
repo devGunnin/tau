@@ -9,18 +9,33 @@ use crate::run::{Parser, TurnResults};
 use crate::spec::RunSpec;
 
 pub(crate) const SUMMARY_CHARS: usize = 200;
+/// Asks once per supervised run to wait for processes the agent's commands left running.
+pub(crate) const STOP_HOOK: &str = "tau __stop-hook";
 
 /// Arguments for a headless run; the prompt itself goes to stdin.
+#[cfg(test)]
 pub(crate) fn args(spec: &RunSpec) -> Vec<String> {
+    args_with(spec, false)
+}
+
+/// As `args`, with the stop hook of a supervised run when `stop_hook` is set.
+pub(crate) fn args_with(spec: &RunSpec, stop_hook: bool) -> Vec<String> {
     let mut args: Vec<String> =
         ["-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
             .map(String::from)
             .to_vec();
     args.extend(["--disallowedTools".into(), "Task,Agent,Workflow".into()]);
+    let mut hooks = serde_json::Map::new();
     if spec.lineage.is_some() {
         let hook = serde_json::json!({"type":"command","command":"tau inbox --hook"});
-        let settings = serde_json::json!({"hooks":{"PostToolUse":[{"hooks":[hook]}]}});
-        args.push(format!("--settings={settings}"));
+        hooks.insert("PostToolUse".into(), serde_json::json!([{"hooks":[hook]}]));
+    }
+    if stop_hook {
+        let hook = serde_json::json!({"type":"command","command":STOP_HOOK});
+        hooks.insert("Stop".into(), serde_json::json!([{"hooks":[hook]}]));
+    }
+    if !hooks.is_empty() {
+        args.push(format!("--settings={}", serde_json::json!({"hooks": hooks})));
     }
     let optional = [
         ("--model", spec.model.clone()),
