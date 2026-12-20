@@ -3,11 +3,14 @@
 //! Tau makes each CLI the leader of a private session. The CLI's own helpers, such as MCP
 //! and language servers, stay in that session. Claude Code and Codex start every shell
 //! command in a new session, and `setsid` or a daemon moves a process out as well. So a
-//! live process under the run's supervisor but outside the CLI's session came from a tool.
+//! live process under the run's supervisor but outside the CLI's session came from a tool,
+//! unless it belongs to a CLI child that talks to the CLI over its standard input, as
+//! hooks and MCP servers do. Commands get no such pipe.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Daemons that commands such as `git` start for the user rather than for the task. They
@@ -36,17 +39,19 @@ struct Stat {
     live: bool,
 }
 
-/// Processes to leave out besides the CLI's session.
-#[derive(Clone, Copy, Default)]
-pub struct Ignore {
-    /// The caller's own session, as Claude Code starts each hook in a new one.
-    pub session: Option<i32>,
-    /// Hooks that run beside this one are children of the CLI started at about the same time.
-    pub cli_children_since: Option<(i32, u64)>,
-}
+/// Where the stop hook records the jobs it saw, for the supervisor's report.
+const SEEN: &str = "seen";
+/// Far more than `save` writes for the jobs one run can start.
+const SEEN_BYTES: u64 = 1 << 20;
 
-/// Live jobs below `root`, outside `cli_session`, in tree order.
-pub fn left_running(root: i32, cli_session: i32, ignore: Ignore) -> Vec<Job> {
+/// Live jobs below `root`, outside `cli_session`, in tree order. Leaves out each child of
+/// `cli` for which `helper` holds, with everything below it.
+pub fn left_running(
+    root: i32,
+    cli_session: i32,
+    cli: i32,
+    helper: impl Fn(i32) -> bool,
+) -> Vec<Job> {
     let table = processes();
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
     for (&pid, stat) in &table {
@@ -55,16 +60,15 @@ pub fn left_running(root: i32, cli_session: i32, ignore: Ignore) -> Vec<Job> {
     let mut sessions: Vec<(i32, Job, bool)> = Vec::new();
     let mut stack = vec![root];
     while let Some(pid) = stack.pop() {
+        let stat = table.get(&pid).filter(|_| pid != root);
+        if stat.is_some_and(|stat| stat.ppid == cli && helper(pid)) {
+            continue;
+        }
         let mut below = children.remove(&pid).unwrap_or_default();
         below.sort_unstable_by(|a, b| b.cmp(a));
         stack.extend(below);
-        let Some(stat) = table.get(&pid).filter(|_| pid != root) else { continue };
-        let skipped = !stat.live
-            || stat.session == cli_session
-            || Some(stat.session) == ignore.session
-            || ignore
-                .cli_children_since
-                .is_some_and(|(cli, since)| stat.ppid == cli && stat.start >= since);
+        let Some(stat) = stat else { continue };
+        let skipped = !stat.live || stat.session == cli_session;
         let Some(command) = command_line(pid).filter(|command| !skipped && !daemon(stat, command))
         else {
             continue;
@@ -99,31 +103,69 @@ pub fn describe(jobs: &[Job]) -> String {
     listed.join("; ")
 }
 
-/// Saves jobs as lines of PID, start time and command.
-pub fn save(jobs: &[Job], path: &Path) -> io::Result<()> {
-    let lines: String =
-        jobs.iter().map(|job| format!("{} {} {}\n", job.pid, job.start, job.command)).collect();
-    fs::write(path, lines)
+/// Whether `pid` reads its standard input from a pipe or socket, as hooks and MCP servers
+/// do. Unknown counts as yes, so that only a process known to be a command is listed.
+pub fn talks_to_cli(pid: i32) -> bool {
+    let Ok(input) = fs::read_link(format!("/proc/{pid}/fd/0")) else { return true };
+    let input = input.to_string_lossy();
+    input.starts_with("pipe:") || input.starts_with("socket:")
 }
 
-/// Jobs saved by `save`. A missing or unreadable file has none.
-pub fn load(path: &Path) -> Vec<Job> {
-    let text = fs::read_to_string(path).unwrap_or_default();
+/// Creates a file in the run's private directory. Never follows a link or opens what is
+/// already there, so it cannot block on a FIFO.
+pub fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Replaces the jobs that the last stop saw in `dir` by these, as lines of PID, start
+/// time and command.
+pub fn save(jobs: &[Job], dir: &Path) -> io::Result<()> {
+    let lines: String =
+        jobs.iter().map(|job| format!("{} {} {}\n", job.pid, job.start, job.command)).collect();
+    let partial = dir.join(format!("{SEEN}.{}", std::process::id()));
+    let _ = fs::remove_file(&partial);
+    let written = create_new(&partial).and_then(|mut file| file.write_all(lines.as_bytes()));
+    // Concurrent stops each replace the whole list.
+    let saved = written.and_then(|()| fs::rename(&partial, dir.join(SEEN)));
+    if saved.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    saved
+}
+
+/// Jobs saved by `save` in `dir`, or None if no stop saved any. Reads only a regular file.
+pub fn load(dir: &Path) -> Option<Vec<Job>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(SEEN))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    Read::by_ref(&mut file).take(SEEN_BYTES).read_to_string(&mut text).ok()?;
     let parse = |line: &str| {
         let mut words = line.splitn(3, ' ');
         let pid = words.next()?.parse().ok()?;
         let start = words.next()?.parse().ok()?;
         Some(Job { pid, start, command: words.next()?.to_owned() })
     };
-    text.lines().filter_map(parse).collect()
+    Some(text.lines().filter_map(parse).collect())
+}
+
+/// Whether `job` is still the same live process.
+pub fn running(job: &Job) -> bool {
+    stat(job.pid).is_some_and(|stat| stat.live && stat.start == job.start)
 }
 
 pub fn parent(pid: i32) -> Option<i32> {
     stat(pid).map(|stat| stat.ppid)
-}
-
-pub fn start_time(pid: i32) -> Option<u64> {
-    stat(pid).map(|stat| stat.start)
 }
 
 /// The first argument after the program, to recognise the supervisor.

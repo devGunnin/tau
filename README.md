@@ -212,14 +212,17 @@ lifetimes. The server needs a local PID namespace view of `/proc` with
 Under that supervisor the CLI also gets a stop hook. When the agent ends its turn while
 processes that its commands started are still running, the hook asks the agent once to
 wait for them or to end its turn again if they do not matter. It counts only processes
-outside the CLI's own session, which is where Claude Code and Codex run commands, so
-MCP servers and other CLI helpers never count. Session daemons such as `gpg-agent`,
+outside the CLI's own session, which is where Claude Code and Codex run commands. It
+leaves out CLI children that read their standard input from a pipe or socket, as hooks
+and MCP servers do, with everything they start. Session daemons such as `gpg-agent`,
 `ssh-agent` and SSH control masters, and git's automatic maintenance, are ignored too.
-The hook never asks a cancelled, timed-out or grace-stopped run to wait. If such
-processes are still running when the CLI exits, cleanup stops them and `done.warning`
-names them, and says whether the agent had been asked to wait. agy has no hooks, so
-its runs get only the warning. Codex kills a command's process group when the command
-returns, so there only jobs started in a new session reach the hook.
+The hook never asks a cancelled, timed-out or grace-stopped run to wait. It keeps its
+state in a private directory for the run. If processes that the last stop listed are
+still running when the CLI exits, cleanup stops them and `done.warning` names them. It
+says whether the agent had been asked to wait and whether the run was stopped. agy has
+no hooks, so for its runs the warning names every process outside the CLI's session.
+Codex kills a command's process group when the command returns, so there only jobs
+started in a new session reach the hook.
 
 If Linux denies a signal or a child cannot be reaped within five seconds, the run
 reports the cleanup error in `done.error`, including on cancellation and timeout.

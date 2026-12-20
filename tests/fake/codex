@@ -27,16 +27,21 @@ printf '%s' "$stdin" > prompt.txt
 prompt=$(printf '%s\n' "$stdin" | tail -n 1)
 mode=${prompt%% *}
 
-# Like a turn that ends with a shell job in its own session and an MCP server in the
-# CLI's session. The stop hook runs twice in new sessions, as Claude Code starts hooks.
-stop_twice() {
+# Like a turn that ends with a shell job in its own session, an MCP server in the CLI's
+# session, and a sibling hook in its own session that reads from the CLI and starts a
+# child. The stop hook runs in a new session, as Claude Code starts hooks: twice, or
+# once when the CLI then exits.
+stop_hooks() {
   sleep 30 &
   echo $! > helper.pid
+  sleep 60 | setsid sh -c 'sleep 30 & echo $! > sibling.pid; wait' &
   if [ "$1" = job ]; then
     sh -c 'setsid sleep 30 < /dev/null > /dev/null 2>&1 & echo $! > job.pid'
   fi
+  while [ ! -s sibling.pid ]; do sleep 0.01; done
   setsid tau __stop-hook < args.txt > first-stop.json || exit 9
-  setsid tau __stop-hook < args.txt > second-stop.json || exit 9
+  : > second-stop.json
+  [ "$2" = once ] || setsid tau __stop-hook < args.txt > second-stop.json || exit 9
 }
 # Leaves one child in the CLI's group and a TERM-proof daemon in a new session.
 detach() {
@@ -88,8 +93,8 @@ case $mode in
   detach-*)
     detach
     ;;
-  leave-job | kill-job | quiet-stop)
-    [ "$mode" = quiet-stop ] && stop_twice || stop_twice job
+  leave-job | kill-job | ask-once | quiet-stop)
+    [ "$mode" = quiet-stop ] && stop_hooks || stop_hooks job "${mode#ask-}"
     # Like Claude Code, which stops its own background tasks as it exits.
     [ "$mode" = kill-job ] && kill "$(cat job.pid)"
     ;;

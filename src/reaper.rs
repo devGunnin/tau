@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, PipeReader, Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, ExitStatus};
 
@@ -79,23 +80,31 @@ fn supervise(
         return Err(io::Error::last_os_error());
     }
     check_available()?;
-    let marker = Marker::new();
-    let (leader, exec_error) =
-        fork_cli(cli(program, signals).args(args).env(hook::MARKER, &marker.0))?;
-    let status = monitor(launcher, leader, &signals, &marker.0);
-    // Running when the agent ended its turn anyway. The CLI may have stopped them since.
-    let mut left = jobs::load(&marker.0);
-    let asked = !left.is_empty();
-    // The CLI led its own session. What its tool calls started is in others.
-    for job in jobs::left_running(std::process::id() as i32, leader, jobs::Ignore::default()) {
-        if !left.iter().any(|seen| (seen.pid, seen.start) == (job.pid, job.start)) {
-            left.push(job);
-        }
+    let state = State::new();
+    let mut cli = cli(program, signals);
+    if let Some(dir) = &state.0 {
+        cli.env(hook::STATE, dir);
     }
-    let left = (!left.is_empty()).then(|| stopped(&left, asked));
+    let (leader, exec_error) = fork_cli(cli.args(args))?;
+    let (mut stopped, mut claimed) = (false, false);
+    let status = monitor(launcher, leader, &signals, || {
+        // A stopped run must end, so the stop hook may no longer ask to wait.
+        stopped = true;
+        claimed |= state.claim().is_ok();
+    });
+    // A forced stop kills the CLI without asking it to stop.
+    let stopped = stopped || status.as_ref().is_ok_and(|status| status.signal() == Some(SIGKILL));
+    let asked = !claimed && state.claimed();
+    let left = match state.seen() {
+        // What the last stop saw from the agent's commands and is still running now.
+        Some(seen) => seen.into_iter().filter(jobs::running).collect(),
+        // No hook ran, as with agy. The CLI led its own session; tool calls ran in others.
+        None => jobs::left_running(std::process::id() as i32, leader, leader, |_| false),
+    };
     // A descendant that outlives cleanup must not change the outcome of the CLI's own work.
     let cleanup = drain::descendants().err().map(|err| format!("CLI supervisor: {err}"));
-    drop(marker);
+    drop(state);
+    let left = (!left.is_empty()).then(|| report(&left, asked, stopped, cleanup.is_none()));
     let status = status?;
     if status.code() == Some(125) {
         check_exec(exec_error)?;
@@ -104,38 +113,64 @@ fn supervise(
     Ok((status, (!warning.is_empty()).then(|| warning.join(". "))))
 }
 
-fn stopped(jobs: &[jobs::Job], asked: bool) -> String {
+fn report(jobs: &[jobs::Job], asked: bool, stopped: bool, cleaned: bool) -> String {
     let (what, verb, them) = match jobs.len() {
         1 => ("a process".to_string(), "was", "it"),
         n => (format!("{n} processes"), "were", "them"),
     };
+    let ended = if stopped { "the run was stopped" } else { "the agent's turn ended" };
     let asked = if asked { " after Tau asked the agent once to wait" } else { "" };
+    let cleanup = if cleaned { "stopped" } else { "tried to stop" };
     format!(
-        "the agent's turn ended{asked} while {what} that its commands started {verb} still \
-         running, and the run's cleanup stopped {them}: {}",
+        "{ended}{asked} while {what} that its commands started {verb} still running, and the run's \
+         cleanup {cleanup} {them}: {}",
         jobs::describe(jobs)
     )
 }
 
-/// Where the stop hook records that it asked, removed when the run is over.
-struct Marker(std::path::PathBuf);
+/// The run's private directory for the stop hook's state, removed when the run is over.
+struct State(Option<std::path::PathBuf>);
 
-impl Marker {
-    fn new() -> Marker {
+impl State {
+    fn new() -> State {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
             .filter(|dir| dir.is_absolute() && dir.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let marker = Marker(dir.join(format!("tau-stop-{}", std::process::id())));
-        // A file from an earlier supervisor with the same PID would silence the hook.
-        let _ = std::fs::remove_file(&marker.0);
-        marker
+        let mut template = dir.join("tau-stop-XXXXXX").into_os_string().into_vec();
+        if template.contains(&0) {
+            return State(None);
+        }
+        template.push(0);
+        // SAFETY: a writable NUL-terminated template. mkdtemp creates a new 0700 directory.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return State(None);
+        }
+        template.pop();
+        State(Some(OsString::from_vec(template).into()))
+    }
+
+    /// Takes the one question for the supervisor. Fails if the hook asked first.
+    fn claim(&self) -> io::Result<File> {
+        let dir = self.0.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        jobs::create_new(&dir.join(hook::ONCE))
+    }
+
+    fn claimed(&self) -> bool {
+        let once = self.0.as_ref().and_then(|dir| dir.join(hook::ONCE).symlink_metadata().ok());
+        once.is_some_and(|once| once.is_file())
+    }
+
+    fn seen(&self) -> Option<Vec<jobs::Job>> {
+        jobs::load(self.0.as_ref()?)
     }
 }
 
-impl Drop for Marker {
+impl Drop for State {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -224,7 +259,7 @@ fn monitor(
     launcher: i32,
     leader: i32,
     signals: &libc::sigset_t,
-    marker: &std::path::Path,
+    mut on_term: impl FnMut(),
 ) -> io::Result<ExitStatus> {
     assert!(leader > 1);
     assert_ne!(launcher, leader);
@@ -240,8 +275,7 @@ fn monitor(
                 return Ok(ExitStatus::from_raw(SIGKILL));
             }
             if signal == SIGTERM {
-                // A stopped run must end, so the stop hook may no longer ask to wait.
-                let _ = std::fs::OpenOptions::new().append(true).create(true).open(marker);
+                on_term();
                 send(-leader, SIGTERM)?;
             }
         }
