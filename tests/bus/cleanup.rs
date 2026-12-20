@@ -284,12 +284,15 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
     }
 }
 
+const ASKED: &str = "Tau had asked the agent once whether to wait for processes still running";
+const NOT_ASKED: &str = "Tau had not asked the agent whether to wait";
+
 #[test]
-fn stop_hook_asks_once_about_a_job_left_running_and_done_reports_it() {
+fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
     let dir = scratch("bus-stop-hook");
     let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
     for engine in ["claude-code", "codex"] {
-        for mode in ["leave-job", "ask-once", "kill-job"] {
+        for mode in ["leave-job", "ask-once", "kill-job", "write-full"] {
             let id = format!("{engine}-{mode}");
             bus.run_on(&dir, &id, engine, mode);
             let result = values(&bus.call(&dir, &["wait", &id]));
@@ -299,41 +302,56 @@ fn stop_hook_asks_once_about_a_job_left_running_and_done_reports_it() {
             assert!(args.contains("tau __stop-hook"), "{id} has no stop hook: {args}");
             let [job, helper, sibling] = ["job.pid", "helper.pid", "sibling.pid"]
                 .map(|name| common::recorded_pid(&work, name));
+            // The job and a sibling hook's shell and child: everything outside the CLI's
+            // session but the hook itself.
+            let listed = |text: &str, pids: &[u32]| {
+                for pid in pids {
+                    assert!(text.contains(&format!("{pid} sleep 30")), "{id}: {text}");
+                }
+                assert!(text.contains(" sh -c sleep 30 & echo"), "{id}: {text}");
+                assert!(
+                    !text.contains(&format!("{helper} ")),
+                    "{id} lists the CLI's helper: {text}"
+                );
+                assert!(!text.contains("__stop-hook"), "{id} lists the hook: {text}");
+            };
 
             let first = fs::read_to_string(work.join("first-stop.json")).unwrap();
-            let first: Value = serde_json::from_str(&first).expect("the first stop is blocked");
-            assert_eq!(first["decision"], "block", "{first}");
-            let reason = first["reason"].as_str().unwrap();
-            assert!(
-                reason.starts_with(&format!(
-                    "A process that your commands started is still running: {job} sleep 30."
-                )),
-                "{reason}"
-            );
+            if mode == "write-full" {
+                assert_eq!(first, "", "{id}");
+            } else {
+                let first: Value = serde_json::from_str(&first).expect("the first stop is blocked");
+                assert_eq!(first["decision"], "block", "{first}");
+                let reason = first["reason"].as_str().unwrap();
+                let start = "3 processes outside the CLI's session are still running: ";
+                assert!(reason.starts_with(start), "{reason}");
+                assert!(reason.contains("If any are yours and you need their results"), "{reason}");
+                listed(reason, &[job, sibling]);
+            }
             assert_eq!(
                 fs::read_to_string(work.join("second-stop.json")).unwrap(),
                 "",
                 "asked twice"
             );
 
-            let warning = result[0]["warning"].as_str();
+            let warning = result[0]["warning"].as_str().unwrap_or_else(|| panic!("{result:?}"));
+            // The CLI stopped the job itself, so cleanup did not.
+            let (count, stopped) = match mode {
+                "kill-job" => (2, vec![sibling]),
+                _ => (3, vec![job, sibling]),
+            };
+            let start = format!(
+                "after the CLI exited, the run's cleanup stopped {count} processes still running \
+                 outside the CLI's session: "
+            );
+            assert!(warning.starts_with(&start), "{id}: {warning}");
+            listed(warning, &stopped);
             if mode == "kill-job" {
-                // The CLI stopped the job itself, so cleanup did not.
-                assert_eq!(warning, None, "{result:?}");
-            } else {
-                assert_eq!(
-                    warning,
-                    Some(
-                        format!(
-                            "the agent's turn ended after Tau asked the agent once to wait while \
-                             a process that its commands started was still running, and the \
-                             run's cleanup stopped it: {job} sleep 30"
-                        )
-                        .as_str()
-                    ),
-                    "{id}"
-                );
+                assert!(!warning.contains(&format!("{job} ")), "{id}: {warning}");
             }
+            // An answer that could not be written did not ask.
+            let asked = if mode == "write-full" { NOT_ASKED } else { ASKED };
+            assert!(warning.ends_with(&format!(". {asked}")), "{id}: {warning}");
             assert_gone(&[job, helper, sibling]);
         }
     }
@@ -352,7 +370,7 @@ fn stop_hook_and_done_stay_silent_about_the_clis_own_helpers() {
         for stop in ["first-stop.json", "second-stop.json"] {
             assert_eq!(fs::read_to_string(work.join(stop)).unwrap(), "", "{engine} {stop}");
         }
-        assert_gone(&["helper.pid", "sibling.pid"].map(|name| common::recorded_pid(&work, name)));
+        assert_gone(&[common::recorded_pid(&work, "helper.pid")]);
     }
 }
 
@@ -369,8 +387,8 @@ fn stop_hook_never_asks_a_cancelled_run_to_wait() {
     assert_eq!(asked, "", "a cancelled run was asked to wait");
     let warning = result[0]["warning"].as_str().unwrap_or_default();
     let expected = format!(
-        "the run was stopped while a process that its commands started was still running, \
-         and the run's cleanup stopped it: {job} sleep 30"
+        "after the run was stopped, the run's cleanup stopped 1 process still running outside \
+         the CLI's session: {job} sleep 30. {NOT_ASKED}"
     );
     assert_eq!(warning, expected, "{result:?}");
     assert_gone(&[job]);

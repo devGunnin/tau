@@ -86,21 +86,17 @@ fn supervise(
         cli.env(hook::STATE, dir);
     }
     let (leader, exec_error) = fork_cli(cli.args(args))?;
-    let (mut stopped, mut claimed) = (false, false);
+    let mut stopped = false;
     let status = monitor(launcher, leader, &signals, || {
         // A stopped run must end, so the stop hook may no longer ask to wait.
         stopped = true;
-        claimed |= state.claim().is_ok();
+        let _ = state.claim();
     });
     // A forced stop kills the CLI without asking it to stop.
     let stopped = stopped || status.as_ref().is_ok_and(|status| status.signal() == Some(SIGKILL));
-    let asked = !claimed && state.claimed();
-    let left = match state.seen() {
-        // What the last stop saw from the agent's commands and is still running now.
-        Some(seen) => seen.into_iter().filter(jobs::running).collect(),
-        // No hook ran, as with agy. The CLI led its own session; tool calls ran in others.
-        None => jobs::left_running(std::process::id() as i32, leader, leader, |_| false),
-    };
+    let asked = state.asked();
+    // The CLI led its own session, which ended with it. Everything else is listed.
+    let left = jobs::outside_session(std::process::id() as i32, leader, &[]);
     // A descendant that outlives cleanup must not change the outcome of the CLI's own work.
     let cleanup = drain::descendants().err().map(|err| format!("CLI supervisor: {err}"));
     drop(state);
@@ -113,18 +109,24 @@ fn supervise(
     Ok((status, (!warning.is_empty()).then(|| warning.join(". "))))
 }
 
-fn report(jobs: &[jobs::Job], asked: bool, stopped: bool, cleaned: bool) -> String {
-    let (what, verb, them) = match jobs.len() {
-        1 => ("a process".to_string(), "was", "it"),
-        n => (format!("{n} processes"), "were", "them"),
+/// States what cleanup stopped and whether the agent had been asked. Aeon recognizes it by
+/// `still running outside the CLI's session`.
+fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> String {
+    let what = match left.len() {
+        1 => "1 process".to_string(),
+        n => format!("{n} processes"),
     };
-    let ended = if stopped { "the run was stopped" } else { "the agent's turn ended" };
-    let asked = if asked { " after Tau asked the agent once to wait" } else { "" };
+    let after = if stopped { "after the run was stopped" } else { "after the CLI exited" };
     let cleanup = if cleaned { "stopped" } else { "tried to stop" };
+    let asked = if asked {
+        "Tau had asked the agent once whether to wait for processes still running"
+    } else {
+        "Tau had not asked the agent whether to wait"
+    };
     format!(
-        "{ended}{asked} while {what} that its commands started {verb} still running, and the run's \
-         cleanup {cleanup} {them}: {}",
-        jobs::describe(jobs)
+        "{after}, the run's cleanup {cleanup} {what} still running outside the CLI's session: \
+         {}. {asked}",
+        jobs::describe(left)
     )
 }
 
@@ -150,19 +152,15 @@ impl State {
         State(Some(OsString::from_vec(template).into()))
     }
 
-    /// Takes the one question for the supervisor. Fails if the hook asked first.
+    /// Takes the one question, so that the stop hook can no longer ask.
     fn claim(&self) -> io::Result<File> {
         let dir = self.0.as_ref().ok_or(io::ErrorKind::NotFound)?;
         jobs::create_new(&dir.join(hook::ONCE))
     }
 
-    fn claimed(&self) -> bool {
-        let once = self.0.as_ref().and_then(|dir| dir.join(hook::ONCE).symlink_metadata().ok());
-        once.is_some_and(|once| once.is_file())
-    }
-
-    fn seen(&self) -> Option<Vec<jobs::Job>> {
-        jobs::load(self.0.as_ref()?)
+    /// Whether the stop hook wrote its question to the CLI.
+    fn asked(&self) -> bool {
+        self.0.as_ref().is_some_and(|dir| jobs::is_file(&dir.join(hook::ASKED)))
     }
 }
 

@@ -210,19 +210,23 @@ lifetimes. The server needs a local PID namespace view of `/proc` with
 `/proc/thread-self/children`.
 
 Under that supervisor the CLI also gets a stop hook. When the agent ends its turn while
-processes that its commands started are still running, the hook asks the agent once to
-wait for them or to end its turn again if they do not matter. It counts only processes
-outside the CLI's own session, which is where Claude Code and Codex run commands. It
-leaves out CLI children that read their standard input from a pipe or socket, as hooks
-and MCP servers do, with everything they start. Session daemons such as `gpg-agent`,
-`ssh-agent` and SSH control masters, and git's automatic maintenance, are ignored too.
-The hook never asks a cancelled, timed-out or grace-stopped run to wait. It keeps its
-state in a private directory for the run. If processes that the last stop listed are
-still running when the CLI exits, cleanup stops them and `done.warning` names them. It
-says whether the agent had been asked to wait and whether the run was stopped. agy has
-no hooks, so for its runs the warning names every process outside the CLI's session.
-Codex kills a command's process group when the command returns, so there only jobs
-started in a new session reach the hook.
+processes outside the CLI's own session are still running, the hook asks once: it lists
+them by PID and command, and says that if any are the agent's and it needs their
+results, it should wait for them, and otherwise end its turn. Tau does not guess which
+processes the agent's commands started. Claude Code and Codex run commands in new
+sessions, but a hook or MCP server can leave that session too, and then the agent spends
+one short turn on it. Processes in the CLI's session, the hook itself, session daemons
+such as `gpg-agent`, `ssh-agent` and SSH control masters, and git's automatic maintenance
+are left out. The hook never asks a cancelled, timed-out or grace-stopped run to wait,
+and keeps its state in a private directory for the run. When the CLI has exited,
+cleanup stops every process still running outside the CLI's session and `done.warning`
+names them, for example `after the CLI exited, the run's cleanup stopped 1 process still
+running outside the CLI's session: 4242 sleep 30. Tau had asked the agent once whether
+to wait for processes still running`. It says `after the run was stopped` for a cancel,
+time limit or forced stop, `tried to stop` if cleanup failed, and `Tau had not asked the
+agent whether to wait` unless the hook's question reached the CLI. agy has no hooks, so
+its runs only get the warning. Codex kills a command's process group when the command
+returns, so there only jobs started in a new session reach the hook.
 
 If Linux denies a signal or a child cannot be reaped within five seconds, the run
 reports the cleanup error in `done.error`, including on cancellation and timeout.

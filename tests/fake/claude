@@ -58,19 +58,24 @@ answer() {
 result() {
   printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s","total_cost_usd":0.0125,"usage":{"input_tokens":4,"cache_creation_input_tokens":20,"cache_read_input_tokens":200,"output_tokens":80},"modelUsage":{"fake":{"inputTokens":4,"outputTokens":80,"cacheReadInputTokens":200,"cacheCreationInputTokens":20}}}\n' "$1" "$session"
 }
-# Like a turn that ends with a shell job in its own session, an MCP server in the CLI's
-# session, and a sibling hook in its own session that reads from the CLI and starts a
-# child. The stop hook runs in a new session, as Claude Code starts hooks: twice, or
-# once when the CLI then exits.
+# Like a turn that ends with an MCP server in the CLI's session and, with "job", a sibling
+# hook in its own session that reads from the CLI and starts a child, and a shell job in its
+# own session. The stop hook runs in a new session, as Claude Code starts hooks: twice, or
+# once when the CLI then exits. With "full", its first answer cannot be written.
 stop_hooks() {
   sleep 30 &
   echo $! > helper.pid
-  sleep 60 | setsid sh -c 'sleep 30 & echo $! > sibling.pid; wait' &
   if [ "$1" = job ]; then
+    sleep 60 | setsid sh -c 'sleep 30 & echo $! > sibling.pid; wait' &
     sh -c 'setsid sleep 30 < /dev/null > /dev/null 2>&1 & echo $! > job.pid'
+    while [ ! -s sibling.pid ]; do sleep 0.01; done
   fi
-  while [ ! -s sibling.pid ]; do sleep 0.01; done
-  setsid tau __stop-hook < args.txt > first-stop.json || exit 9
+  : > first-stop.json
+  if [ "$2" = full ]; then
+    setsid tau __stop-hook < args.txt > /dev/full || exit 9
+  else
+    setsid tau __stop-hook < args.txt > first-stop.json || exit 9
+  fi
   : > second-stop.json
   [ "$2" = once ] || setsid tau __stop-hook < args.txt > second-stop.json || exit 9
 }
@@ -210,8 +215,13 @@ tree-child')
     sleep 30 &
     wait
     ;;
-  leave-job | kill-job | ask-once | quiet-stop)
-    [ "$mode" = quiet-stop ] && stop_hooks || stop_hooks job "${mode#ask-}"
+  leave-job | kill-job | ask-once | write-full | quiet-stop)
+    case $mode in
+      quiet-stop) stop_hooks ;;
+      ask-once) stop_hooks job once ;;
+      write-full) stop_hooks job full ;;
+      *) stop_hooks job ;;
+    esac
     # Like Claude Code, which stops its own background tasks as it exits.
     [ "$mode" = kill-job ] && kill "$(cat job.pid)"
     complete
