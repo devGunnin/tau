@@ -5,13 +5,21 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, PipeReader, Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, ExitStatus};
 
 use libc::{SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, SIGUSR1};
 
 mod drain;
+mod hook;
+mod jobs;
 pub use drain::check_available;
+pub use hook::run as stop_hook;
+
+// Leave space in the 4095-byte supervisor warning for the facts before the list
+// and any cleanup error after it.
+const REPORT_LIST_BYTES: usize = 3500;
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
     let fd = positive_id(args.next()).filter(|&fd| fd > 2).ok_or(io::ErrorKind::InvalidInput)?;
@@ -22,11 +30,11 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<ExitCode> {
         supervise(launcher, &program, args)
     })();
     match result {
-        Ok((status, cleanup)) => {
-            // A leading NUL confirms the CLI's status. Any cleanup failure follows it as a warning.
+        Ok((status, warning)) => {
+            // A leading NUL confirms the CLI's status. A warning about cleanup follows it.
             let mut message = vec![0];
-            if let Some(err) = cleanup {
-                message.extend_from_slice(truncated(&err.to_string(), 4095).as_bytes());
+            if let Some(warning) = warning {
+                message.extend_from_slice(truncated(&warning, 4095).as_bytes());
             }
             report.write_all(&message)?;
             let code = status.code().unwrap_or_else(|| 128 + status.signal().expect("exit signal"));
@@ -65,7 +73,7 @@ fn supervise(
     launcher: i32,
     program: &OsStr,
     args: impl Iterator<Item = OsString>,
-) -> io::Result<(ExitStatus, Option<io::Error>)> {
+) -> io::Result<(ExitStatus, Option<String>)> {
     let signals = supervisor_signals()?;
     // The launcher's death may have preceded handler installation.
     if unsafe { libc::getppid() } != launcher {
@@ -76,15 +84,91 @@ fn supervise(
         return Err(io::Error::last_os_error());
     }
     check_available()?;
-    let (leader, exec_error) = fork_cli(cli(program, signals).args(args))?;
-    let status = monitor(launcher, leader, &signals);
+    let state = State::new();
+    let mut cli = cli(program, signals);
+    if let Some(dir) = &state.0 {
+        cli.env(hook::STATE, dir);
+    }
+    let (leader, exec_error) = fork_cli(cli.args(args))?;
+    let mut stopped = false;
+    let status = monitor(launcher, leader, &signals, || {
+        // A stopped run must end, so the stop hook may no longer ask to wait.
+        stopped = true;
+        let _ = state.claim();
+    });
+    // A forced stop kills the CLI without asking it to stop.
+    let stopped = stopped || status.as_ref().is_ok_and(|status| status.signal() == Some(SIGKILL));
+    let asked = state.asked();
+    // The CLI led its own session, which ended with it. Everything else is listed.
+    let left = jobs::outside_session(std::process::id() as i32, leader, &[]);
     // A descendant that outlives cleanup must not change the outcome of the CLI's own work.
-    let cleanup = drain::descendants().err();
+    let cleanup = drain::descendants().err().map(|err| format!("CLI supervisor: {err}"));
+    drop(state);
+    let left = (!left.is_empty()).then(|| report(&left, asked, stopped, cleanup.is_none()));
     let status = status?;
     if status.code() == Some(125) {
         check_exec(exec_error)?;
     }
-    Ok((status, cleanup))
+    let warning = [left, cleanup].into_iter().flatten().collect::<Vec<_>>();
+    Ok((status, (!warning.is_empty()).then(|| warning.join(". "))))
+}
+
+/// States what cleanup stopped and whether the agent had been asked. Aeon recognizes it by
+/// `still running outside the CLI's session`.
+fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> String {
+    let what = match left.len() {
+        1 => "1 process".to_string(),
+        n => format!("{n} processes"),
+    };
+    let after = if stopped { "after the run was stopped" } else { "after the CLI exited" };
+    let cleanup = if cleaned { "stopped" } else { "tried to stop" };
+    let asked = if asked { "agent was asked" } else { "agent was not asked" };
+    format!(
+        "{after}, cleanup {cleanup} {what} still running outside the CLI's session ({asked}): {}",
+        jobs::describe(left, REPORT_LIST_BYTES)
+    )
+}
+
+/// The run's private directory for the stop hook's state, removed when the run is over.
+struct State(Option<std::path::PathBuf>);
+
+impl State {
+    fn new() -> State {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let mut template = dir.join("tau-stop-XXXXXX").into_os_string().into_vec();
+        if template.contains(&0) {
+            return State(None);
+        }
+        template.push(0);
+        // SAFETY: a writable NUL-terminated template. mkdtemp creates a new 0700 directory.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            return State(None);
+        }
+        template.pop();
+        State(Some(OsString::from_vec(template).into()))
+    }
+
+    /// Takes the one question, so that the stop hook can no longer ask.
+    fn claim(&self) -> io::Result<File> {
+        let dir = self.0.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        jobs::create_new(&dir.join(hook::ONCE))
+    }
+
+    /// Whether the stop hook wrote its question to the CLI.
+    fn asked(&self) -> bool {
+        self.0.as_ref().is_some_and(|dir| jobs::is_file(&dir.join(hook::ASKED)))
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Return as soon as the child exists so a slow exec cannot prevent handling a stop.
@@ -168,7 +252,12 @@ fn supervisor_signals() -> io::Result<libc::sigset_t> {
     }
 }
 
-fn monitor(launcher: i32, leader: i32, signals: &libc::sigset_t) -> io::Result<ExitStatus> {
+fn monitor(
+    launcher: i32,
+    leader: i32,
+    signals: &libc::sigset_t,
+    mut on_term: impl FnMut(),
+) -> io::Result<ExitStatus> {
     assert!(leader > 1);
     assert_ne!(launcher, leader);
     let mut block = true;
@@ -183,6 +272,7 @@ fn monitor(launcher: i32, leader: i32, signals: &libc::sigset_t) -> io::Result<E
                 return Ok(ExitStatus::from_raw(SIGKILL));
             }
             if signal == SIGTERM {
+                on_term();
                 send(-leader, SIGTERM)?;
             }
         }

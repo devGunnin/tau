@@ -21,9 +21,7 @@ pub(super) fn check_supervisor(
         // An early stop can arrive before the supervisor installs its handlers.
         "" if matches!(exit.signal(), Some(libc::SIGUSR1 | libc::SIGTERM)) => Ok(None),
         "\0" if exit.code().is_some() => Ok(None),
-        detail if exit.code().is_some() && detail.starts_with('\0') => {
-            Ok(Some(format!("CLI supervisor: {}", &detail[1..])))
-        }
+        detail if exit.code().is_some() && detail.starts_with('\0') => Ok(Some(detail[1..].into())),
         "" | "\0" => Err(io::Error::other(format!(
             "CLI supervisor ended with {exit} without confirming cleanup"
         ))),
@@ -95,7 +93,7 @@ mod tests {
         assert!(check(125, b"").unwrap_err().to_string().contains("without confirming cleanup"));
         assert_eq!(check(125, b"\0").unwrap(), None);
         assert_eq!(check(127, b"\0").unwrap(), None);
-        let warning = check(0, b"\0cleanup failed").unwrap().unwrap();
+        let warning = check(0, b"\0CLI supervisor: cleanup failed").unwrap().unwrap();
         assert_eq!(warning, "CLI supervisor: cleanup failed");
         assert!(check(125, b"cleanup failed").unwrap_err().to_string().contains("cleanup failed"));
         assert!(check(0, b"cleanup failed").unwrap_err().to_string().contains("unexpected"));
