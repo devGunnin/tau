@@ -40,10 +40,13 @@ fn discovers_visible_ids_normalizes_effort_and_caches_agy() {
     let home = common::scratch("models-discover");
     let dir = home.join(".claude/cache/model-catalog");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("account-cc.json"), r#"{"catalog":{"config":{"models":[{"section":"main","id":"new"},{"section":"deprecated","id":"old"},{"section":"overflow","id":"more"}]}}}"#).unwrap();
+    fs::write(dir.join("account-cc.json"), r#"{"catalog":{"config":{"models":[{"section":"main","id":"new"},{"section":"main","id":"off","disabled":true},{"section":"deprecated","id":"old"},{"section":"overflow","id":"more"}]}}}"#).unwrap();
     fs::create_dir(home.join(".codex")).unwrap();
     fs::write(home.join(".codex/models_cache.json"), r#"{"models":[{"visibility":"hide","slug":"secret"},{"visibility":"list","slug":"future"}]}"#).unwrap();
-    agy(&home, "printf 'future-high\\tHigh\\nfuture-low\\tLow\\nplain\\tPlain\\n'");
+    agy(
+        &home,
+        "printf 'ID\\tName\\nId\\tDisplay Name\\nfuture-high\\tHigh\\nfuture-low\\tLow\\nplain\\tPlain\\n'",
+    );
     let first = models(&home);
     let columns: Vec<Vec<_>> = first
         .lines()
@@ -87,10 +90,12 @@ fn additions_are_per_engine_and_cannot_change_columns() {
 }
 
 #[test]
-fn slow_agy_falls_back() {
+fn slow_agy_falls_back_and_kills_the_wrappers_child() {
     let home = common::scratch("models-timeout");
-    agy(&home, "exec /bin/sleep 10");
+    agy(&home, r#"/bin/sleep 30 & echo $! > "$HOME/pid"; wait"#);
     let start = std::time::Instant::now();
     assert_eq!(models(&home), FALLBACK);
     assert!(start.elapsed().as_secs() < 8);
+    let pid = fs::read_to_string(home.join("pid")).unwrap().trim().parse().unwrap();
+    common::wait_until(|| !common::is_alive(pid));
 }

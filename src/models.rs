@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 
 const ROWS: [(&str, &str, &str); 3] = [
     (
@@ -61,6 +62,9 @@ fn cached_models(
     let json: Value = serde_json::from_str(&read(path)?).ok()?;
     let mut names = Vec::new();
     for model in json.pointer(pointer)?.as_array()? {
+        if model["disabled"] == true {
+            continue;
+        }
         if model[field].as_str().is_some_and(|v| visible.contains(&v)) {
             if let Some(id) = model[key].as_str() {
                 add(&mut names, id);
@@ -74,6 +78,9 @@ fn agy_names(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in text.lines() {
         let Some((id, _)) = line.split_once('\t') else { continue };
+        if id.trim().eq_ignore_ascii_case("id") {
+            continue;
+        }
         let base = match id.rsplit_once('-') {
             Some((base, "none" | "low" | "medium" | "high" | "xhigh" | "max")) => base,
             _ => id,
@@ -96,26 +103,38 @@ fn agy(home: &Path) -> Option<Vec<String>> {
 
     // Stay inside Aeon's four-second probe deadline, including stdout collection.
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let output = runtime
-        .block_on(async {
-            let mut command = tokio::process::Command::new("agy");
-            for var in crate::subscription::NON_SUBSCRIPTION_VARS {
-                command.env_remove(var);
+    let text = runtime.block_on(async {
+        let mut command = tokio::process::Command::new("agy");
+        for var in crate::subscription::NON_SUBSCRIPTION_VARS {
+            command.env_remove(var);
+        }
+        let mut child = command
+            .arg("models")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let mut text = String::new();
+        let probe = async {
+            // Drain before reaping so a wrapper that exits first still pins the group ID.
+            stdout.read_to_string(&mut text).await?;
+            child.wait().await
+        };
+        match tokio::time::timeout(Duration::from_millis(3500), probe).await {
+            Ok(Ok(status)) => status.success().then_some(text),
+            _ => {
+                if let Some(pid) = child.id() {
+                    // SAFETY: the unreaped child leads its own process group.
+                    unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                }
+                None
             }
-            let probe = command
-                .arg("models")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output();
-            tokio::time::timeout(Duration::from_millis(3500), probe).await
-        })
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
+        }
+    })?;
     let names = agy_names(&text);
     if !names.is_empty() && fs::create_dir_all(dir).is_ok() {
         let temp = cache.with_extension(std::process::id().to_string());
