@@ -1,6 +1,7 @@
 //! Suggestions only. No vendor lookup during argument validation or execution.
 use std::env;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -103,6 +104,18 @@ fn agy(home: &Path) -> Option<Vec<String>> {
 
     // Stay inside Aeon's four-second probe deadline, including stdout collection.
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    // Lead the probe group with a watcher. Only Tau holds the pipe writer, so
+    // even SIGKILL from Aeon delivers EOF. PID 0 targets the watcher's
+    // own group, including any children left behind by an agy wrapper.
+    let mut watcher = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "read -r line; kill -KILL 0"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let text = runtime.block_on(async {
         let mut command = tokio::process::Command::new("agy");
         for var in crate::subscription::NON_SUBSCRIPTION_VARS {
@@ -110,7 +123,7 @@ fn agy(home: &Path) -> Option<Vec<String>> {
         }
         let mut child = command
             .arg("models")
-            .process_group(0)
+            .process_group(watcher.id() as libc::pid_t)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -120,21 +133,15 @@ fn agy(home: &Path) -> Option<Vec<String>> {
         let mut stdout = child.stdout.take()?;
         let mut text = String::new();
         let probe = async {
-            // Drain before reaping so a wrapper that exits first still pins the group ID.
             stdout.read_to_string(&mut text).await?;
             child.wait().await
         };
-        match tokio::time::timeout(Duration::from_millis(3500), probe).await {
-            Ok(Ok(status)) => status.success().then_some(text),
-            _ => {
-                if let Some(pid) = child.id() {
-                    // SAFETY: the unreaped child leads its own process group.
-                    unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-                }
-                None
-            }
-        }
-    })?;
+        let status = tokio::time::timeout(Duration::from_millis(3500), probe).await.ok()?.ok()?;
+        status.success().then_some(text)
+    });
+    // wait closes stdin first, triggering group cleanup on every return path.
+    watcher.wait().ok()?;
+    let text = text?;
     let names = agy_names(&text);
     if !names.is_empty() && fs::create_dir_all(dir).is_ok() {
         let temp = cache.with_extension(std::process::id().to_string());

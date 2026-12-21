@@ -2,6 +2,7 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -11,15 +12,19 @@ codex         gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra              low medium 
 agy           gemini-4-neon, gemini-4-hydrogen, gemini-4-carbon      low medium high xhigh
 ";
 
-fn models(home: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_tau"))
+fn models_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tau"));
+    command
         .env_clear()
         .env("GEMINI_API_KEY", "must-be-removed")
         .env("HOME", home)
         .env("PATH", home)
-        .arg("models")
-        .output()
-        .unwrap();
+        .arg("models");
+    command
+}
+
+fn models(home: &Path) -> String {
+    let output = models_command(home).output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout).unwrap()
@@ -89,13 +94,37 @@ fn additions_are_per_engine_and_cannot_change_columns() {
     assert_eq!(models(&home), FALLBACK.replace("terra              ", "terra, vendor/new  "));
 }
 
+fn slow_wrapper(home: &Path) {
+    agy(home, r#"/bin/sleep 30 & echo $$ $! > "$HOME/pids"; wait"#);
+}
+
+fn assert_probe_stopped(home: &Path) {
+    let pids = fs::read_to_string(home.join("pids")).unwrap();
+    assert_eq!(pids.split_whitespace().count(), 2);
+    for pid in pids.split_whitespace() {
+        let pid = pid.parse().unwrap();
+        common::wait_until(|| !common::is_alive(pid));
+    }
+}
+
 #[test]
 fn slow_agy_falls_back_and_kills_the_wrappers_child() {
     let home = common::scratch("models-timeout");
-    agy(&home, r#"/bin/sleep 30 & echo $! > "$HOME/pid"; wait"#);
+    slow_wrapper(&home);
     let start = std::time::Instant::now();
     assert_eq!(models(&home), FALLBACK);
     assert!(start.elapsed().as_secs() < 8);
-    let pid = fs::read_to_string(home.join("pid")).unwrap().trim().parse().unwrap();
-    common::wait_until(|| !common::is_alive(pid));
+    assert_probe_stopped(&home);
+}
+
+#[test]
+fn killing_taus_group_stops_the_agy_wrapper_and_child() {
+    let home = common::scratch("models-cancel");
+    slow_wrapper(&home);
+    let mut tau = models_command(&home).process_group(0).spawn().unwrap();
+    common::wait_until(|| fs::read_to_string(home.join("pids")).is_ok_and(|s| s.ends_with('\n')));
+    // SAFETY: Tau is the unreaped leader of the group created above.
+    assert_eq!(unsafe { libc::killpg(tau.id() as libc::pid_t, libc::SIGKILL) }, 0);
+    assert!(!tau.wait().unwrap().success());
+    assert_probe_stopped(&home);
 }
