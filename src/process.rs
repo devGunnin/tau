@@ -16,20 +16,7 @@ use crate::Lineage;
 mod report;
 use report::{ERROR_BYTES, check_supervisor, read_supervisor_report, wrapper};
 
-/// Withheld from the CLIs: each would move a run off the subscription login.
-const NON_SUBSCRIPTION_VARS: [&str; 11] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "AGY_ADC_AUTH",
-];
+use crate::subscription::NON_SUBSCRIPTION_VARS;
 
 pub(crate) struct Program {
     pub path: PathBuf,

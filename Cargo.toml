@@ -13,6 +13,6 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "process", "rt"] }
 tokio-stream = "0.1"
 ureq = { version = "3", default-features = false }
