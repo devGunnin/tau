@@ -1,9 +1,11 @@
 //! Headless runs and the commands agents use to coordinate on their bus.
 mod client;
 mod ledger;
+mod models;
 #[cfg(target_os = "linux")]
 mod reaper;
 mod server;
+mod subscription;
 
 use std::env;
 use std::fs::OpenOptions;
@@ -21,11 +23,6 @@ use ledger::Job;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use tau::{Done, Engine, Event, RunSpec, Status, Tokens};
-
-const MODELS: &str = "\
-claude-code   claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5    low medium high xhigh max
-codex         gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra              low medium high xhigh
-agy           gemini-4-neon, gemini-4-hydrogen, gemini-4-carbon      low medium high xhigh";
 
 const USAGE: &str = "\
 usage: tau run --engine claude-code|codex|agy --model M --effort L [--cwd D]
@@ -70,7 +67,7 @@ fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         Some("models") => {
-            println!("{MODELS}");
+            println!("{}", models::catalog(true));
             Ok(ExitCode::SUCCESS)
         }
         Some("run") if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
@@ -326,7 +323,7 @@ impl Options {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("tau: {message}\n\n{USAGE}\n{MODELS}");
+    eprintln!("tau: {message}\n\n{USAGE}\n{}", models::catalog(false));
     ExitCode::from(EXIT_USAGE)
 }
 

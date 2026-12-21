@@ -37,7 +37,7 @@ To build Tau alone from source on Unix, use Rust 1.87+ and
 
 ## Quickstart
 
-Run `tau models` offline to see model names and effort levels. For a live run,
+Run `tau models` to see model names and effort levels. For a live run,
 install and sign in to Claude Code, Codex or agy on `PATH`. In a trusted checkout,
 try this with a Claude subscription that includes the selected model.
 
@@ -47,6 +47,28 @@ tau run --engine claude-code --model claude-sonnet-5-5 --effort medium 'Summariz
 ```
 
 The command streams JSON lines and ends with a `done` event.
+
+## Model suggestions
+
+Only `tau models` discovers models. It reads Claude Code’s most recently updated
+`~/.claude/cache/model-catalog/*-cc.json` and Codex’s `~/.codex/models_cache.json`
+when available. These suggestions can lag behind a release or account switch until
+the CLI refreshes its catalog. Tau respects `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
+
+For Antigravity it calls `agy models`, which can contact the service. Tau waits
+up to 3.5 seconds and caches successful lists for 15 minutes under
+`~/.cache/tau`. Each engine falls back independently to built-in examples.
+
+To add suggestions, put one engine and model per line in `~/.config/tau/models`.
+Tau respects `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`.
+
+```
+codex my-custom-model
+agy my-gemini-model
+```
+
+Effort suggestions apply to the engine and can vary by model. You can always
+pass any model ID directly to `tau run`.
 
 ## CLI
 
