@@ -286,6 +286,28 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
     }
 }
 
+#[test]
+fn a_codex_session_without_tool_calls_is_asked_once_to_carry_on() {
+    let dir = scratch("bus-stop-hook-carry-on");
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    for mode in ["one-reply", "used-tool"] {
+        bus.run_on(&dir, mode, "codex", mode);
+        let result = values(&bus.call(&dir, &["wait", mode]));
+        assert_eq!(result[0]["status"], "ok", "{result:?}");
+        assert!(result[0]["warning"].is_null(), "{result:?}");
+        let [first, second] = ["first-stop.json", "second-stop.json"]
+            .map(|name| fs::read_to_string(dir.join(mode).join(name)).unwrap());
+        assert_eq!(second, "", "{mode}");
+        if mode == "used-tool" {
+            assert_eq!(first, "");
+            continue;
+        }
+        let first: Value = serde_json::from_str(&first).expect("the first stop is blocked");
+        assert_eq!(first["decision"], "block", "{first}");
+        assert!(first["reason"].as_str().unwrap().contains("without using any tool"), "{first}");
+    }
+}
+
 const ASKED: &str = "agent was asked";
 const NOT_ASKED: &str = "agent was not asked";
 

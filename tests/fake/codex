@@ -108,6 +108,16 @@ case $mode in
     # Like Claude Code, which stops its own background tasks as it exits.
     [ "$mode" = kill-job ] && kill "$(cat job.pid)"
     ;;
+  one-reply | used-tool)
+    # A session record as Codex keeps it, and the event its stop hook gets, twice.
+    echo '{"type":"response_item","payload":{"type":"message","role":"assistant"}}' > record.jsonl
+    [ "$mode" = used-tool ] &&
+      echo '{"type":"response_item","payload":{"type":"custom_tool_call"}}' >> record.jsonl
+    for stop in first second; do
+      printf '{"hook_event_name":"Stop","transcript_path":"%s/record.jsonl"}' "$PWD" |
+        setsid tau __stop-hook > "$stop-stop.json" || exit 9
+    done
+    ;;
   followup)
     # Long enough that a root which does not wait is gone before the marker appears.
     sleep 0.5

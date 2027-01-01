@@ -340,7 +340,8 @@ impl Codex {
                 self.turn_report = item["text"].as_str().unwrap_or_default().into();
                 events.push(Event::Text { text: self.turn_report.clone() });
             }
-            "agent_message" | "reasoning" | "todo_list" | "error" | "" => {}
+            // `hook_prompt` is a stop hook's question, not something the agent did.
+            "agent_message" | "reasoning" | "todo_list" | "error" | "hook_prompt" | "" => {}
             _ => {
                 // Announced once: some items report a start and an end, some only an end.
                 let id = item["id"].as_str().unwrap_or_default();
@@ -447,6 +448,9 @@ mod tests {
         let change = parser.feed(&json!({"type": "item.completed", "item": patch}));
         let expected = Event::Tool { name: "file_change".into(), summary: "a.rs, b.rs".into() };
         assert_eq!(change, [expected]);
+
+        let question = json!({"id": "item_4", "type": "hook_prompt"});
+        assert!(parser.feed(&json!({"type": "item.completed", "item": question})).is_empty());
 
         let message = json!({"id": "item_3", "type": "agent_message", "text": "done"});
         parser.feed(&json!({"type": "item.completed", "item": message}));
