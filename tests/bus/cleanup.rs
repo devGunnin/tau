@@ -290,11 +290,16 @@ fn tree_cleanup_ends_every_engine_run_and_spares_a_concurrent_one() {
 fn a_codex_session_without_tool_calls_is_asked_once_to_carry_on() {
     let dir = scratch("bus-stop-hook-carry-on");
     let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
-    for mode in ["one-reply", "used-tool"] {
+    for (mode, expected) in [
+        ("one-reply", "original\n\nupdated"),
+        ("repeat-reply", "original"),
+        ("used-tool", "original"),
+    ] {
         bus.run_on(&dir, mode, "codex", mode);
         let result = values(&bus.call(&dir, &["wait", mode]));
         assert_eq!(result[0]["status"], "ok", "{result:?}");
         assert!(result[0]["warning"].is_null(), "{result:?}");
+        assert_eq!(result[0]["final_text"], expected, "{mode}");
         let [first, second] = ["first-stop.json", "second-stop.json"]
             .map(|name| fs::read_to_string(dir.join(mode).join(name)).unwrap());
         assert_eq!(second, "", "{mode}");

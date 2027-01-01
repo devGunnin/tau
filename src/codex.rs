@@ -259,6 +259,7 @@ pub(crate) struct Codex {
     latest: Snapshot,
     turn_usage: Option<Snapshot>,
     turn_report: String,
+    before_hook: String,
     turns: TurnResults,
     /// The last `error` line: fatal only if no turn completes after it.
     error: Option<Verdict>,
@@ -279,6 +280,7 @@ impl Parser for Codex {
             "turn.started" => {
                 self.turns.verdict = None;
                 self.turn_report.clear();
+                self.before_hook.clear();
                 self.turn_usage = None;
             }
             "turn.completed" => {
@@ -291,7 +293,11 @@ impl Parser for Codex {
                     });
                 }
                 self.error = None;
-                self.turns.success(std::mem::take(&mut self.turn_report));
+                let mut report = std::mem::take(&mut self.turn_report);
+                if report == self.before_hook {
+                    report.clear();
+                }
+                self.turns.success(report);
             }
             "turn.failed" => self.turns.verdict = Some(Err(message_of(&line["error"]))),
             "error" => self.error = Some(Err(message_of(line))),
@@ -340,7 +346,12 @@ impl Codex {
                 self.turn_report = item["text"].as_str().unwrap_or_default().into();
                 events.push(Event::Text { text: self.turn_report.clone() });
             }
-            // `hook_prompt` is a stop hook's question, not something the agent did.
+            // The stop hook can ask for another answer within the same Codex turn.
+            // Keep the original even if the follow-up fails or changes it.
+            "hook_prompt" if self.announced.is_empty() && self.before_hook.is_empty() => {
+                self.before_hook = std::mem::take(&mut self.turn_report);
+                self.turns.report(self.before_hook.clone());
+            }
             "agent_message" | "reasoning" | "todo_list" | "error" | "hook_prompt" | "" => {}
             _ => {
                 // Announced once: some items report a start and an end, some only an end.

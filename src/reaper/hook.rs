@@ -30,8 +30,7 @@ const CARRY_ON: &str = "carry-on";
 const CARRY_ON_REASON: &str = "You ended your turn without using any tool. If the task is not \
     done, carry it out now: your tools work in this session. If something blocks you, say \
     what, with the exact error of any command that failed. Only if your reply already completed \
-    the task, send it again unchanged, as only your last reply is reported. Tau asks this only \
-    once.";
+    the task, send it again unchanged. Tau asks this only once.";
 
 pub fn run() -> ExitCode {
     // Read all of the event so that the CLI never waits on a full pipe.
@@ -59,7 +58,8 @@ fn block(reason: &str) -> bool {
 fn carry_on(state: &Path, event: &Value) -> bool {
     let Some(transcript) = event["transcript_path"].as_str() else { return false };
     // The supervisor of a stopped run has created `ONCE`, and that run must end.
-    File::open(transcript).is_ok_and(|file| codex_without_tools(BufReader::new(file)))
+    !jobs::is_file(&state.join(CARRY_ON))
+        && File::open(transcript).is_ok_and(|file| codex_without_tools(BufReader::new(file)))
         && !jobs::is_file(&state.join(ONCE))
         && jobs::create_new(&state.join(CARRY_ON)).is_ok()
 }
