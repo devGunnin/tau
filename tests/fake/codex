@@ -71,6 +71,10 @@ case $mode in
   replay)
     exec cat replay.jsonl
     ;;
+  replay-wait)
+    cat replay.jsonl
+    exec sleep 30
+    ;;
   reconnect)
     echo '{"type":"error","message":"Reconnecting... 1/5"}'
     sleep 3

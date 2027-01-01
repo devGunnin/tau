@@ -293,10 +293,12 @@ impl Parser for Codex {
                     });
                 }
                 self.error = None;
+                let first = std::mem::take(&mut self.before_hook);
                 let mut report = std::mem::take(&mut self.turn_report);
-                if report == self.before_hook {
+                if report == first {
                     report.clear();
                 }
+                self.turns.report(first);
                 self.turns.success(report);
             }
             "turn.failed" => self.turns.verdict = Some(Err(message_of(&line["error"]))),
@@ -347,10 +349,9 @@ impl Codex {
                 events.push(Event::Text { text: self.turn_report.clone() });
             }
             // The stop hook can ask for another answer within the same Codex turn.
-            // Keep the original even if the follow-up fails or changes it.
+            // A completed turn reports both. One cut short reports its latest text.
             "hook_prompt" if self.announced.is_empty() && self.before_hook.is_empty() => {
                 self.before_hook = std::mem::take(&mut self.turn_report);
-                self.turns.report(self.before_hook.clone());
             }
             "agent_message" | "reasoning" | "todo_list" | "error" | "hook_prompt" | "" => {}
             _ => {
