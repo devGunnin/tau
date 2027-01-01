@@ -250,6 +250,13 @@ unless the hook's question reached the CLI. agy has no hooks, so
 its runs only get the warning. Codex kills a command's process group when the command
 returns, so there only jobs started in a new session reach the hook.
 
+Some Codex models at times end a task with "I couldn't do this" before using any tool.
+When a Codex session ends its turn and has never called a tool, the same hook asks once
+per run to carry the task out, to report the exact error if something blocks it, or to
+send the reply again if it was already complete. This costs an extra turn even for a
+complete answer. Once the turn completes, `final_text` keeps both replies in order,
+counting an exact repeat once. A run cut short before that reports its latest text.
+
 If Linux denies a signal or a child cannot be reaped within five seconds, the run
 reports the cleanup error in `done.error`, including on cancellation and timeout.
 Such a child can survive. If the supervisor itself fails to answer a forced stop

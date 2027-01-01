@@ -71,6 +71,10 @@ case $mode in
   replay)
     exec cat replay.jsonl
     ;;
+  replay-wait)
+    cat replay.jsonl
+    exec sleep 30
+    ;;
   reconnect)
     echo '{"type":"error","message":"Reconnecting... 1/5"}'
     sleep 3
@@ -107,6 +111,25 @@ case $mode in
     esac
     # Like Claude Code, which stops its own background tasks as it exits.
     [ "$mode" = kill-job ] && kill "$(cat job.pid)"
+    ;;
+  one-reply | repeat-reply | used-tool)
+    # A session record as Codex keeps it, and the event its stop hook gets, twice.
+    echo '{"type":"response_item","payload":{"type":"message","role":"assistant"}}' > record.jsonl
+    [ "$mode" = used-tool ] &&
+      echo '{"type":"response_item","payload":{"type":"custom_tool_call"}}' >> record.jsonl
+    echo '{"type":"item.completed","item":{"id":"first","type":"agent_message","text":"original","phase":"final_answer"}}'
+    for stop in first second; do
+      printf '{"hook_event_name":"Stop","transcript_path":"%s/record.jsonl"}' "$PWD" |
+        setsid tau __stop-hook > "$stop-stop.json" || exit 9
+      if [ -s "$stop-stop.json" ]; then
+        echo '{"type":"item.completed","item":{"id":"hook","type":"hook_prompt"}}'
+        reply=updated
+        [ "$mode" = repeat-reply ] && reply=original
+        printf '{"type":"item.completed","item":{"id":"second","type":"agent_message","text":"%s","phase":"final_answer"}}\n' "$reply"
+      fi
+    done
+    echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":5}}'
+    exit 0
     ;;
   followup)
     # Long enough that a root which does not wait is gone before the marker appears.

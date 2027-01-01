@@ -259,6 +259,7 @@ pub(crate) struct Codex {
     latest: Snapshot,
     turn_usage: Option<Snapshot>,
     turn_report: String,
+    before_hook: String,
     turns: TurnResults,
     /// The last `error` line: fatal only if no turn completes after it.
     error: Option<Verdict>,
@@ -279,6 +280,7 @@ impl Parser for Codex {
             "turn.started" => {
                 self.turns.verdict = None;
                 self.turn_report.clear();
+                self.before_hook.clear();
                 self.turn_usage = None;
             }
             "turn.completed" => {
@@ -291,7 +293,13 @@ impl Parser for Codex {
                     });
                 }
                 self.error = None;
-                self.turns.success(std::mem::take(&mut self.turn_report));
+                let first = std::mem::take(&mut self.before_hook);
+                let mut report = std::mem::take(&mut self.turn_report);
+                if report == first {
+                    report.clear();
+                }
+                self.turns.report(first);
+                self.turns.success(report);
             }
             "turn.failed" => self.turns.verdict = Some(Err(message_of(&line["error"]))),
             "error" => self.error = Some(Err(message_of(line))),
@@ -340,7 +348,12 @@ impl Codex {
                 self.turn_report = item["text"].as_str().unwrap_or_default().into();
                 events.push(Event::Text { text: self.turn_report.clone() });
             }
-            "agent_message" | "reasoning" | "todo_list" | "error" | "" => {}
+            // The stop hook can ask for another answer within the same Codex turn.
+            // A completed turn reports both. One cut short reports its latest text.
+            "hook_prompt" if self.announced.is_empty() && self.before_hook.is_empty() => {
+                self.before_hook = std::mem::take(&mut self.turn_report);
+            }
+            "agent_message" | "reasoning" | "todo_list" | "error" | "hook_prompt" | "" => {}
             _ => {
                 // Announced once: some items report a start and an end, some only an end.
                 let id = item["id"].as_str().unwrap_or_default();
@@ -447,6 +460,9 @@ mod tests {
         let change = parser.feed(&json!({"type": "item.completed", "item": patch}));
         let expected = Event::Tool { name: "file_change".into(), summary: "a.rs, b.rs".into() };
         assert_eq!(change, [expected]);
+
+        let question = json!({"id": "item_4", "type": "hook_prompt"});
+        assert!(parser.feed(&json!({"type": "item.completed", "item": question})).is_empty());
 
         let message = json!({"id": "item_3", "type": "agent_message", "text": "done"});
         parser.feed(&json!({"type": "item.completed", "item": message}));

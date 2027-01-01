@@ -131,6 +131,52 @@ fn codex_preserves_completed_reports_and_streams_each_turns_snapshot() {
 }
 
 #[test]
+fn a_codex_run_cut_short_after_the_stop_question_reports_its_latest_text() {
+    let test = "cli-codex-cut-short";
+    let first =
+        r#"{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"I couldn't"}}"#;
+    let question = r#"{"type":"item.completed","item":{"id":"b","type":"hook_prompt"}}"#;
+    let command =
+        r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"ls"}}"#;
+    let later =
+        r#"{"type":"item.completed","item":{"id":"d","type":"agent_message","text":"Fixed it"}}"#;
+    let failed = r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#;
+    let completed = r#"{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":2}}"#;
+    for (records, expected) in [
+        (vec![first, question, command, later, failed], "Fixed it"),
+        (vec![first, question, command, failed], "I couldn't"),
+        (vec![first, question, command, later, completed], "I couldn't\n\nFixed it"),
+    ] {
+        let result = done(&replay(test, "codex", &records).output().unwrap());
+        let ok = records.contains(&completed);
+        assert_eq!(result.status, if ok { Status::Ok } else { Status::Failed });
+        assert_eq!(result.final_text, expected);
+    }
+
+    for (limit, status) in [("2", Status::TimedOut), ("20", Status::Cancelled)] {
+        let args = ["--engine", "codex", "--model", "m", "--time-limit", limit, "replay-wait"];
+        let mut cmd = tau(test, &args);
+        let records = [first, question, command, later].join("\n") + "\n";
+        fs::write(scratch_path(test).join("replay.jsonl"), records).unwrap();
+        let mut child = cmd.spawn().unwrap();
+        let mut result = None;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            match serde_json::from_str(&line.unwrap()).unwrap() {
+                Event::Text { text } if text == "Fixed it" && status == Status::Cancelled => {
+                    send_signal(child.id(), "-TERM");
+                }
+                Event::Done(done) => result = Some(done),
+                _ => {}
+            }
+        }
+        child.wait().unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.status, status);
+        assert_eq!(result.final_text, "Fixed it");
+    }
+}
+
+#[test]
 fn an_earlier_codex_snapshot_cannot_hide_missing_usage_in_a_later_turn() {
     let test = "cli-codex-later-rollout";
     let home = scratch(&format!("{test}-home"));
