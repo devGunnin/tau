@@ -521,7 +521,7 @@ sh -c 'setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $!'"#,
     // The same program, directory, cgroup and run variables, but not a descendant of the run.
     let env = fs::read_to_string(dir.join("run.env")).unwrap();
     assert!(env.contains("TAU_RUN=worker\n") && env.contains("TAU_STOP_STATE="), "{env}");
-    let outsider = Outsider(
+    let mut outsider = Outsider(
         std::process::Command::new("setsid")
             .args(["sleep", "30"])
             .current_dir(&dir)
@@ -552,7 +552,10 @@ sh -c 'setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $!'"#,
     );
     assert_eq!(result[0]["warning"], warning, "{result:?}");
     assert_gone(&[app]);
-    assert!(common::is_alive(outside), "cleanup stopped a process from outside the run");
+    assert!(
+        outsider.0.try_wait().unwrap().is_none(),
+        "cleanup stopped a process from outside the run"
+    );
 }
 
 #[test]

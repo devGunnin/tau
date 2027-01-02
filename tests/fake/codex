@@ -38,6 +38,15 @@ stop_hooks() {
     sleep 60 | setsid sh -c 'sleep 30 & echo $! > sibling.pid; wait' &
     sh -c 'setsid sleep 30 < /dev/null > /dev/null 2>&1 & echo $! > job.pid'
     while [ ! -s sibling.pid ]; do sleep 0.01; done
+    # Do not ask the hook before both jobs have exec'd sleep.
+    for pid in "$(cat job.pid)" "$(cat sibling.pid)"; do
+      attempts=0
+      while [ "$(cat /proc/$pid/comm 2>/dev/null)" != sleep ]; do
+        [ "$attempts" -lt 300 ] || exit 9
+        attempts=$((attempts + 1))
+        sleep 0.01
+      done
+    done
   fi
   : > first-stop.json
   if [ "$2" = full ]; then
