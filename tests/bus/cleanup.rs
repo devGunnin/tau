@@ -352,9 +352,13 @@ fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
                 let first: Value = serde_json::from_str(&first).expect("the first stop is blocked");
                 assert_eq!(first["decision"], "block", "{first}");
                 let reason = first["reason"].as_str().unwrap();
-                let start = "3 processes outside the CLI's session are still running: ";
+                let start =
+                    "3 processes this run started are still running outside the CLI's session: ";
                 assert!(reason.starts_with(start), "{reason}");
-                assert!(reason.contains("If any are yours and you need their results"), "{reason}");
+                assert!(
+                    reason.contains("If you need their results, wait for them now"),
+                    "{reason}"
+                );
                 listed(reason, &[job, sibling]);
             }
             assert_eq!(
@@ -372,8 +376,8 @@ fn stop_hook_asks_once_about_processes_left_running_and_done_reports_them() {
             // An answer that could not be written did not ask.
             let asked = if mode == "write-full" { NOT_ASKED } else { ASKED };
             let start = format!(
-                "after the CLI exited, cleanup stopped {count} processes still running outside \
-                 the CLI's session ({asked}): "
+                "after the CLI exited, cleanup stopped {count} processes this run started, still \
+                 running outside the CLI's session ({asked}): "
             );
             assert!(warning.starts_with(&start), "{id}: {warning}");
             listed(warning, &stopped);
@@ -415,8 +419,8 @@ fn stop_hook_never_asks_a_cancelled_run_to_wait() {
     assert_eq!(asked, "", "a cancelled run was asked to wait");
     let warning = result[0]["warning"].as_str().unwrap_or_default();
     let expected = format!(
-        "after the run was stopped, cleanup stopped 1 process still running outside the CLI's \
-         session ({NOT_ASKED}): {job} sleep 30"
+        "after the run was stopped, cleanup stopped 1 process this run started, still running \
+         outside the CLI's session ({NOT_ASKED}): {job} sleep 30"
     );
     assert_eq!(warning, expected, "{result:?}");
     assert_gone(&[job]);
@@ -478,7 +482,9 @@ done"#,
     let warning = result[0]["warning"].as_str().unwrap();
     assert!(warning.contains(&format!("({ASKED}):")), "{warning}");
     assert!(
-        warning.contains("stopped 2 processes still running outside the CLI's session"),
+        warning.contains(
+            "stopped 2 processes this run started, still running outside the CLI's session"
+        ),
         "{warning}"
     );
     for entry in entries {
@@ -487,6 +493,66 @@ done"#,
     }
     assert_eq!(fs::read_to_string(dir.join("second-stop.json")).unwrap(), "");
     assert_gone(&pids);
+}
+
+/// A process from outside the run, such as a window the user opened.
+struct Outsider(std::process::Child);
+
+impl Drop for Outsider {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn cleanup_lists_and_stops_an_app_the_run_opened_but_not_the_same_app_from_outside() {
+    let dir = scratch("bus-stop-hook-outsider");
+    // A launcher that starts the app in a new session and exits, as desktop launchers do.
+    fs::write(
+        dir.join("start-jobs"),
+        r#"tr '\0' '\n' < /proc/$$/environ | grep -E '^(TAU_|PATH=)' > run.env
+sh -c 'setsid sleep 30 </dev/null >/dev/null 2>&1 & echo $!'"#,
+    )
+    .unwrap();
+    let bus = Server::with_args(&dir, &["--cleanup", "tree"]);
+    bus.run(&dir, "worker", &["--time-limit", "10"], "probe-stop");
+    let app = probe_jobs(&dir, 1, |raw| raw == b"sleep\x0030\0")[0];
+    // The same program, directory, cgroup and run variables, but not a descendant of the run.
+    let env = fs::read_to_string(dir.join("run.env")).unwrap();
+    assert!(env.contains("TAU_RUN=worker\n") && env.contains("TAU_STOP_STATE="), "{env}");
+    let outsider = Outsider(
+        std::process::Command::new("setsid")
+            .args(["sleep", "30"])
+            .current_dir(&dir)
+            .envs(env.lines().filter_map(|line| line.split_once('=')))
+            .spawn()
+            .unwrap(),
+    );
+    let outside = outsider.0.id();
+    wait_until(|| {
+        fs::read(format!("/proc/{outside}/cmdline")).is_ok_and(|raw| raw == b"sleep\x0030\0")
+    });
+    let cgroup = |pid| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    assert_eq!(cgroup(app), cgroup(outside));
+
+    fs::write(dir.join("continue-stop"), "").unwrap();
+    let result = values(&bus.call(&dir, &["wait", "worker"]));
+    assert_eq!(result[0]["status"], "ok", "{result:?}");
+    let hook: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("first-stop.json")).unwrap()).unwrap();
+    let reason = hook["reason"].as_str().unwrap();
+    let listed = format!(
+        "1 process this run started is still running outside the CLI's session: {app} sleep 30. "
+    );
+    assert!(reason.starts_with(&listed), "{reason}");
+    let warning = format!(
+        "after the CLI exited, cleanup stopped 1 process this run started, still running outside \
+         the CLI's session ({ASKED}): {app} sleep 30"
+    );
+    assert_eq!(result[0]["warning"], warning, "{result:?}");
+    assert_gone(&[app]);
+    assert!(common::is_alive(outside), "cleanup stopped a process from outside the run");
 }
 
 #[test]
@@ -512,8 +578,8 @@ done"#
         assert_eq!(result[0]["status"], "ok", "{result:?}");
         let warning = result[0]["warning"].as_str().unwrap();
         let prefix = format!(
-            "after the CLI exited, cleanup stopped 10 processes still running outside the CLI's \
-             session ({asked}): "
+            "after the CLI exited, cleanup stopped 10 processes this run started, still running \
+             outside the CLI's session ({asked}): "
         );
         let list = warning.strip_prefix(&prefix).unwrap_or_else(|| panic!("{warning}"));
         assert!(warning.len() <= 4095, "{warning}");

@@ -2,8 +2,9 @@
 //!
 //! Tau makes each CLI the leader of a private session. Claude Code and Codex start every
 //! shell command in a new session, and `setsid` or a daemon moves a process out as well.
-//! Tau does not guess which of these processes the agent's commands started: hooks and MCP
-//! servers can live outside the CLI's session too. It lists them, and the agent decides.
+//! Only descendants of the supervisor count, so the run started every one of them. Tau does
+//! not guess whether a command, a hook or an MCP server did: it lists them, and the agent
+//! decides.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

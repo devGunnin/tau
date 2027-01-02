@@ -113,7 +113,8 @@ fn supervise(
     Ok((status, (!warning.is_empty()).then(|| warning.join(". "))))
 }
 
-/// States what cleanup stopped and whether the agent had been asked. Aeon recognizes it by
+/// States what cleanup stopped and whether the agent had been asked. Every process listed
+/// descends from this run, so the run started it, if only indirectly. Aeon recognizes it by
 /// `still running outside the CLI's session`.
 fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> String {
     let what = match left.len() {
@@ -124,7 +125,8 @@ fn report(left: &[jobs::Process], asked: bool, stopped: bool, cleaned: bool) -> 
     let cleanup = if cleaned { "stopped" } else { "tried to stop" };
     let asked = if asked { "agent was asked" } else { "agent was not asked" };
     format!(
-        "{after}, cleanup {cleanup} {what} still running outside the CLI's session ({asked}): {}",
+        "{after}, cleanup {cleanup} {what} this run started, still running outside the CLI's \
+         session ({asked}): {}",
         jobs::describe(left, REPORT_LIST_BYTES)
     )
 }

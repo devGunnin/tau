@@ -2,8 +2,8 @@
 //!
 //! Ending the turn ends the CLI, and the supervisor then kills every process the CLI left
 //! behind. If processes outside the CLI's session are still running, the hook lists them
-//! once per run, and the agent decides whether any are its own and worth waiting for. It
-//! never stops a process.
+//! once per run, and the agent decides whether any are worth waiting for. It never stops a
+//! process.
 //!
 //! Some Codex models at times answer a task with "I couldn't do this" before trying. If a
 //! Codex session ends its turn and has never called a tool, the hook asks once to carry on.
@@ -123,18 +123,19 @@ fn reason(running: &[Process]) -> String {
     let one = running.len() == 1;
     let what = if one { "1 process".to_string() } else { format!("{} processes", running.len()) };
     format!(
-        "{what} outside the CLI's session {verb} still running: {list}. When your turn ends, \
-         Tau stops {all}, and nothing wakes you when {they} {finish}. If {any} yours and \
-         you need {its} results, wait for {them} now in the foreground, for example with `for p \
-         in {pids}; do while kill -0 $p 2>/dev/null; do sleep 30; done; done`, repeated within \
-         your command time limit, then check the output. Otherwise end your turn: Tau asks only \
-         once per run.",
+        "{what} this run started {verb} still running outside the CLI's session: {list}. Your \
+         commands, hooks or MCP servers started {them}, directly or through another program: an \
+         app that a test opened counts, even if its window is on the user's desktop. Nothing \
+         started outside this run is listed. When your turn ends, Tau stops {all}, and nothing \
+         wakes you when {they} {finish}. If you need {its} results, wait for {them} now in the \
+         foreground, for example with `for p in {pids}; do while kill -0 $p 2>/dev/null; do \
+         sleep 30; done; done`, repeated within your command time limit, then check the output. \
+         Otherwise end your turn: Tau asks only once per run.",
         verb = if one { "is" } else { "are" },
         list = jobs::describe(running, usize::MAX),
         all = if one { "it" } else { "all of them" },
         they = if one { "it" } else { "they" },
         finish = if one { "finishes" } else { "finish" },
-        any = if one { "it is" } else { "any are" },
         its = if one { "its" } else { "their" },
         them = if one { "it" } else { "them" },
         pids = pids.join(" "),
